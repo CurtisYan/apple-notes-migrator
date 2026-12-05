@@ -30,7 +30,7 @@ The app requires macOS 14 Sonoma or later and supports both Apple silicon and In
 - Preview note content and attachments, and rename notes individually or in bulk.
 - Filter notes by tag and organize them into folders based on tag hierarchy.
 - Import in batches, track completed notes, and create copies after confirmation.
-- Optionally generate titles with OpenAI-compatible or Anthropic Messages endpoints.
+- Optionally generate titles with OpenAI-compatible or Anthropic Messages endpoints. Compare original and suggested titles in a separate window, then apply them individually or in bulk.
 
 ## Building from source
 

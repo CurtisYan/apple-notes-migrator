@@ -49,6 +49,14 @@ enum Shelf: Hashable {
     case all, pending, imported, untagged, filtered, tag(String)
 }
 
+struct AITitleProposal: Identifiable, Equatable {
+    enum Status { case pending, applied, conflict }
+    let id: String
+    let original: String
+    let suggested: String
+    var status: Status = .pending
+}
+
 @MainActor final class Desk: ObservableObject {
     @Published private(set) var platform: SourcePlatform?
     @Published var source: ImportSource?
@@ -82,6 +90,7 @@ enum Shelf: Hashable {
     @Published var notice = ""
     @Published var results: [String: ImportResult] = [:]
     @Published var aiErrors: [String: String] = [:]
+    @Published private(set) var aiReview: [AITitleProposal] = []
     @Published var aiEnabled = UserDefaults.standard.bool(forKey: "aiEnabled")
     @Published var ai = AIConfig(
         format: AIProtocol(rawValue: UserDefaults.standard.string(forKey: "aiFormat") ?? "") ?? .openAI,
@@ -166,6 +175,7 @@ enum Shelf: Hashable {
                 pathOverrides = [:]
                 results = [:]
                 aiErrors = [:]
+                aiReview = []
                 let destinations = Dictionary(uniqueKeysWithValues: loaded.memos.map { ($0.id, destination($0)) })
                 do { imported = try await writer.history(for: destinations) }
                 catch { notice = "无法核对旧导入记录：" + error.localizedDescription }
@@ -269,38 +279,74 @@ enum Shelf: Hashable {
     var titleCandidates: [Memo] {
         selected.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !manuallyTitled.contains($0.id) }
     }
-    func generatePicked() {
+    private func currentTitle(_ memo: Memo) -> String {
+        let title = titles[memo.id] ?? ""
+        return title.isEmpty ? memo.displayTitle : title
+    }
+
+    func generatePicked(onReviewReady: @escaping @MainActor () -> Void) {
         guard !working, aiEnabled, ai.isReady else { return }
         do { try loadKeyIfNeeded() }
         catch { notice = error.localizedDescription; return }
-        let batch = titleCandidates
+        let batch = titleCandidates.map { (memo: $0, original: currentTitle($0)) }
         guard !batch.isEmpty else { return }
         let config = ai
         generating = true
         notice = "正在生成 0 / \(batch.count) 个标题…"
         Task {
-            defer { generating = false }
-            var succeeded = 0
-            for (index, memo) in batch.enumerated() {
+            var proposals: [AITitleProposal] = []
+            for (index, item) in batch.enumerated() {
+                let memo = item.memo
                 aiErrors[memo.id] = nil
                 do {
                     let value = try await TitleAI.title(config, text: memo.text)
                     let clean = memo.withoutClassificationTags(value)
-                    if !manuallyTitled.contains(memo.id) {
-                        titles[memo.id] = clean.isEmpty ? memo.displayTitle : clean
-                        succeeded += 1
-                    }
+                    let suggestion = normalizedTitle(clean.isEmpty ? memo.displayTitle : clean)
+                    let changed = manuallyTitled.contains(memo.id) || currentTitle(memo) != item.original
+                    proposals.append(.init(id: memo.id, original: item.original, suggested: suggestion,
+                                           status: changed ? .conflict : .pending))
                 } catch { aiErrors[memo.id] = error.localizedDescription }
                 notice = "正在生成 \(index + 1) / \(batch.count) 个标题…"
             }
-            notice = "已生成 \(succeeded) 个标题 · \(batch.count - succeeded) 项未更新"
+            let refreshed = Set(proposals.map(\.id))
+            aiReview = aiReview.filter { !refreshed.contains($0.id) && $0.status == .pending } + proposals
+            generating = false
+            let failed = batch.count - proposals.count
+            notice = failed == 0 ? "已生成 \(proposals.count) 个标题，等待审阅。"
+                : "已生成 \(proposals.count) 个标题，\(failed) 条生成失败。"
+            if !proposals.isEmpty { onReviewReady() }
         }
+    }
+
+    func applyAITitles(_ ids: Set<String>) {
+        guard !working, !ids.isEmpty else { return }
+        let byID = Dictionary(uniqueKeysWithValues: memos.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+        var review = aiReview
+        var applied = 0
+        var conflicts = 0
+        for index in review.indices where ids.contains(review[index].id) && review[index].status == .pending {
+            let proposal = review[index]
+            guard let memo = byID[proposal.id], !manuallyTitled.contains(proposal.id),
+                  currentTitle(memo) == proposal.original else {
+                review[index].status = .conflict
+                conflicts += 1
+                continue
+            }
+            titles[proposal.id] = proposal.suggested
+            aiErrors[proposal.id] = nil
+            review[index].status = .applied
+            applied += 1
+        }
+        aiReview = review
+        notice = conflicts == 0 ? "已应用 \(applied) 个 AI 标题。"
+            : "已应用 \(applied) 个 AI 标题，\(conflicts) 个原标题已修改。"
     }
 }
 
 struct DeskView: View {
     @ObservedObject var desk: Desk
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
     @State private var picking = false
     @State private var hovering = false
     @State private var confirmImport = false
@@ -358,7 +404,9 @@ struct DeskView: View {
             }
         }
         .confirmationDialog("为所选文章生成标题", isPresented: $confirmAI, titleVisibility: .visible) {
-            Button("生成 \(desk.titleCandidates.count) 个标题") { desk.generatePicked() }
+            Button("生成 \(desk.titleCandidates.count) 个标题") {
+                desk.generatePicked { openWindow(id: "ai-title-review") }
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("会把这些文章的正文文字发送到 \(desk.ai.endpoint?.host ?? "所配置的服务")。图片和已有手动标题不会发送。")
@@ -601,6 +649,11 @@ struct DeskView: View {
                     Button { renamingBatch = true } label: {
                         Label("批量改标题", systemImage: "pencil.line").fixedSize()
                     }.buttonStyle(PaperButton(emphasis: false)).disabled(desk.working || desk.selected.isEmpty)
+                    if !desk.aiReview.isEmpty {
+                        Button { openWindow(id: "ai-title-review") } label: {
+                            Label("审阅标题", systemImage: "rectangle.split.2x1").fixedSize()
+                        }.buttonStyle(PaperButton(emphasis: false))
+                    }
                     if desk.aiEnabled {
                         Button { confirmAI = true } label: { Label("为所选拟标题", systemImage: "sparkles").fixedSize() }
                             .buttonStyle(PaperButton(emphasis: false))
@@ -783,6 +836,106 @@ struct BatchTitles: View {
                 }.buttonStyle(PaperButton(emphasis: true)).disabled(changed.isEmpty)
             }.padding(.horizontal, 22).padding(.vertical, 13)
         }.frame(width: 540, height: 495).background(Ink.canvas)
+    }
+}
+
+struct AITitleReview: View {
+    @ObservedObject var desk: Desk
+    @State private var selection: Set<String> = []
+
+    private var pending: Set<String> { Set(desk.aiReview.filter { $0.status == .pending }.map(\.id)) }
+    private var selected: Set<String> { selection.intersection(pending) }
+    private var applied: Int { desk.aiReview.count { $0.status == .applied } }
+    private var allSelected: Bool { !pending.isEmpty && pending.isSubset(of: selection) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("审阅 AI 标题").font(.system(size: 27, weight: .semibold, design: .serif))
+                Text("对照生成结果，点勾后才会替换标题。")
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+            }.padding(23)
+            Divider()
+            if desk.aiReview.isEmpty {
+                ContentUnavailableView("暂无待审阅的标题", systemImage: "sparkles")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 15) {
+                    Toggle(isOn: Binding(get: { allSelected }, set: { on in
+                        if on { selection.formUnion(pending) } else { selection.subtract(pending) }
+                    })) { Text("全选待审阅") }
+                        .labelsHidden().toggleStyle(LargeMemoCheckbox()).disabled(pending.isEmpty || desk.working)
+                        .accessibilityLabel("全选待审阅标题")
+                    Text("原标题").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("新标题").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("应用").frame(width: 55, alignment: .center)
+                }
+                .font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 22).padding(.vertical, 9)
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(desk.aiReview) { proposal in row(proposal) }
+                    }.padding(.horizontal, 15).padding(.bottom, 16)
+                }
+            }
+            Divider()
+            HStack(spacing: 12) {
+                Text("待审阅 \(pending.count) 条 · 已应用 \(applied) 条")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    desk.applyAITitles(selected)
+                    selection = selection.intersection(pending)
+                } label: {
+                    Label("应用所选（\(selected.count)）", systemImage: "checkmark")
+                }
+                .buttonStyle(PaperButton(emphasis: true)).disabled(selected.isEmpty || desk.working)
+            }.padding(.horizontal, 22).padding(.vertical, 12)
+        }
+        .frame(minWidth: 620, minHeight: 385)
+        .background(Ink.canvas)
+        .onChange(of: pending) { _, available in selection.formIntersection(available) }
+    }
+
+    private func row(_ proposal: AITitleProposal) -> some View {
+        HStack(spacing: 15) {
+            Toggle(isOn: Binding(get: { selection.contains(proposal.id) }, set: { on in
+                if on { selection.insert(proposal.id) } else { selection.remove(proposal.id) }
+            })) { Text("选择标题") }
+                .labelsHidden().toggleStyle(LargeMemoCheckbox())
+                .accessibilityLabel("选择标题：" + proposal.original)
+                .disabled(proposal.status != .pending || desk.working)
+                .opacity(proposal.status == .pending ? 1 : 0)
+            Text(proposal.original).foregroundStyle(.secondary)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Text(proposal.suggested).fontWeight(.semibold)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                switch proposal.status {
+                case .pending:
+                    Button {
+                        desk.applyAITitles([proposal.id])
+                        selection.remove(proposal.id)
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 30, height: 30)
+                            .background(Ink.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                    }.buttonStyle(.plain).foregroundStyle(Ink.green)
+                        .help("应用此标题").accessibilityLabel("应用标题：" + proposal.suggested)
+                        .disabled(desk.working)
+                case .applied:
+                    Label("已应用", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(Ink.green)
+                case .conflict:
+                    Text("原标题已改").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }.frame(width: 55)
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 7).padding(.vertical, 9)
+        .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line) }
     }
 }
 
@@ -1086,6 +1239,9 @@ struct AppleNotesMigratorApp: App {
                 .onOpenURL { desk.load($0) }
         }
         .defaultSize(width: 1030, height: 720)
+        Window("审阅 AI 标题", id: "ai-title-review") {
+            AITitleReview(desk: desk)
+        }.defaultSize(width: 810, height: 520)
         Settings { Preferences(desk: desk) }
     }
 }
