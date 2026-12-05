@@ -4,6 +4,8 @@
 
 # Apple Notes Migrator · 迁移至苹果备忘录
 
+**简体中文** · [English](README.en.md)
+
 这是一个面向多个来源的苹果备忘录导入工具。目前支持 flomo。应用自动解析导出的 HTML，每条 MEMO 创建一条备忘录，自动添加本地图片。Mac App 和单文件 Python 工具通过 AppleScript 写入本机备忘录。
 
 ## 支持的平台
@@ -17,6 +19,8 @@
 从上表选择来源平台，单独下载对应的 Python 文件，即可在命令行运行，或将它作为模块用于自己的项目。无需下载整个仓库或安装 Mac App。写入苹果备忘录需要 macOS。
 
 各平台的导出格式、Python 版本要求、运行示例和可用参数，请参阅该平台的渠道说明。建议先预览导入结果，确认后再写入备忘录。
+
+**复用 Python 文件须标注出处。** 如果复制、修改或再分发本仓库的 Python 脚本，请在项目文档或源码中注明 [Apple Notes Migrator（CurtisYan）](https://github.com/CurtisYan/apple-notes-migrator) 并附上仓库链接，同时保留文件内已有的版权和第三方许可证声明。
 
 ## Mac 应用
 

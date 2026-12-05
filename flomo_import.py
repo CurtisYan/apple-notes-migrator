@@ -6,6 +6,11 @@ Write:   python3 flomo_import.py export.zip --layout grouped --import
 Embed:   with open_export(path) as memos: import_plan(plan_import(memos))
 """
 
+# Attribution for reuse: Apple Notes Migrator (CurtisYan)
+# https://github.com/CurtisYan/apple-notes-migrator
+# Credit this project and retain existing license notices if you copy, adapt,
+# or redistribute this file.
+
 # The Notes attachment insertion and duplicate-reference cleanup were adapted
 # from https://github.com/sweetrb/apple-notes-mcp (addAttachmentById).
 # MIT License
