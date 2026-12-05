@@ -89,24 +89,48 @@ class Element:
         return '<'+tag+attrs+'>'+body+('' if tag == 'br' else '</'+tag+'>')
 
 
-def notes_markup(content, tags):
-    blocks = [c for c in content.children if isinstance(c, Element) or c.strip()]
-    result = []
+def title_text(node):
+    if isinstance(node, str):
+        return node
+    if node.tag in ("script", "style", "img", "audio", "source", "iframe", "object", "svg"):
+        return ""
+    if node.tag == "br":
+        return "\n"
+    text = "".join(title_text(child) for child in node.children)
+    return text + ("\n" if node.tag in ("p", "div", "li") else "")
+
+
+def without_classification_tags(text, tags):
+    tokens = {"#" + tag for tag in tags}
+    words = text.split()
+    clean = [word for word in words if word not in tokens]
+    return " ".join(clean) if len(clean) != len(words) else text.strip()
+
+
+def notes_markup(content, tags, *, has_attachments):
+    blocks = [child for child in content.children if isinstance(child, Element) or child.strip()]
+    lines = [line.strip() for line in title_text(content).splitlines() if line.strip()]
+    clean = (without_classification_tags(line, tags) for line in lines)
+    fallback = "图片笔记" if has_attachments else "未命名笔记"
+    title = next((line[:64] for line in clean if line), fallback)
+    first = blocks[0] if blocks else None
+    short_paragraph = isinstance(first, Element) and first.tag in ("p", "div") and not any(
+        node.tag in ("br", "p", "div", "ul", "ol") for node in list(first.walk())[1:]
+    )
+    original = title_text(first).strip() if short_paragraph else ""
+    style_original = bool(original and len(original) <= 70 and original == lines[0]
+                          and without_classification_tags(original, tags) == original)
+    if style_original:
+        title = original
+    prepend = not lines or without_classification_tags(lines[0], tags) != lines[0]
+    result = ["<h1>" + html.escape(title) + "</h1>"] if prepend else []
     for index, block in enumerate(blocks):
-        if not isinstance(block, Element):
+        if isinstance(block, Element):
+            tag = "h1" if index == 0 and style_original else None
+            result.append(block.markup(compact=True, block_tag=tag))
+        else:
             result.append(html.escape(block))
-            continue
-        block_tag = None
-        text = block.text().strip()
-        if block.tag in ('p', 'div') and text:
-            single_line = '\n' not in text and not any(node.tag in ('br', 'p', 'div', 'ul', 'ol') for node in list(block.walk())[1:])
-            if single_line and index == 0 and len(text) <= 70:
-                block_tag = 'h1'
-            elif (single_line and index > 0 and index + 1 < len(blocks)
-                  and text.startswith('#') and text[1:] in tags):
-                block_tag = 'h2'
-        result.append(block.markup(compact=True, block_tag=block_tag))
-    return ''.join(result)
+    return title, "".join(result)
 
 
 class Parser(HTMLParser):
@@ -263,16 +287,14 @@ def load(source):
         occurrences[key] = count + 1
         if count:
             key += "-" + str(count)
-        title = (text.splitlines()[0] if text else "flomo 图片笔记")[:70]
+        legacy_title = (text.splitlines()[0] if text else "flomo 图片笔记")[:70]
         marker = "flomo-import:" + key
-        legacy_body = "<div>" + html.escape(title) + "</div><h1>" + html.escape(title) + "</h1>"
+        legacy_body = "<div>" + html.escape(legacy_title) + "</div><h1>" + html.escape(legacy_title) + "</h1>"
         legacy_body += "<p>flomo 原始时间：" + html.escape(stamp) + "</p>" + content.markup()
         if tags:
             legacy_body += "<p>flomo 标签：" + html.escape(" · ".join(tags)) + "</p>"
         legacy_body += "<p>" + marker + "</p>"
-        body = notes_markup(content, tags)
-        if not text and files:
-            body = "<h1>" + html.escape(title) + "</h1>" + body
+        title, body = notes_markup(content, tags, has_attachments=bool(files))
         notes.append(dict(key=key, title=title, time=stamp, tags=tags, body=body,
                           legacy_body=legacy_body, marker=marker, files=files))
     if missing:

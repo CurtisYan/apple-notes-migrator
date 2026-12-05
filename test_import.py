@@ -48,6 +48,28 @@ class ImportTests(unittest.TestCase):
                 self.assertEqual(top[1][1], ())
             self.assertFalse(attachment.exists())
 
+    def test_every_known_classification_tag_is_excluded_from_title(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "notes.html"
+            tags = '[&quot;面经&quot;,&quot;求职/复盘&quot;]'
+            contents = [
+                "<p>#面经 #求职/复盘 面试 面试雷点</p><p>正文</p>",
+                "<p>#面经 #求职/复盘</p><p>说明 #include 语法</p><p>#面经</p><p>正文</p>",
+                "<p>#面经 #求职/复盘</p>",
+            ]
+            source.write_text("".join(
+                f'<div class="memo" data-tags="{tags}"><div class="time">2026-04-10</div>'
+                f'<div class="content">{content}</div></div>' for content in contents
+            ), encoding="utf-8")
+            first, second, third = load(source)
+            self.assertEqual([n["title"] for n in (first, second, third)],
+                             ["面试 面试雷点", "说明 #include 语法", "未命名笔记"])
+            self.assertTrue(first["body"].startswith("<h1>面试 面试雷点</h1>"))
+            self.assertIn("<p>#面经 #求职/复盘 面试 面试雷点</p>", first["body"])
+            self.assertNotIn("<h2>", second["body"])
+            self.assertEqual(first["tags"], ["面经", "求职/复盘"])
+            self.assertEqual(len(plan_import([first], tags=("面经", "求职"))), 1)
+
     def test_zip_outside_path_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             zip_path = Path(temporary) / "export.zip"

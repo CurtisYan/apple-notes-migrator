@@ -20,28 +20,45 @@ struct Memo: Identifiable, Sendable {
         let shortParagraph: Bool
     }
     var text: String { blocks.map(\.text).joined(separator: "\n\n") }
+    private var titleLines: [Substring] {
+        blocks.flatMap { $0.text.split(whereSeparator: \.isNewline) }
+    }
+
+    func withoutClassificationTags(_ text: String) -> String {
+        let tagTokens = Set(tags.map { "#" + $0 })
+        let words = text.split(whereSeparator: \.isWhitespace)
+        let relevant = words.filter { !tagTokens.contains(String($0)) }
+        if relevant.count == words.count { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return relevant.joined(separator: " ")
+    }
+
     var displayTitle: String {
-        guard let first = blocks.first(where: { !$0.text.isEmpty }) else { return "图片笔记" }
-        return String(first.text.prefix(64))
-    }
-    func body(title: String) -> String {
-        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        var html = ""
-        if !title.isEmpty && title != blocks.first?.text { html += "<h1>\(escapeHTML(title))</h1>" }
-        for (index, block) in blocks.enumerated() {
-            if index == 0 && block.shortParagraph &&
-                ((!title.isEmpty && title == block.text) || (title.isEmpty && !block.text.isEmpty && block.text.count <= 70)) {
-                html += wrapBlock(block.html, tag: "h1")
-            } else if index > 0 && index + 1 < blocks.count && block.shortParagraph &&
-                        block.text.hasPrefix("#") && tags.contains(String(block.text.dropFirst())) {
-                html += wrapBlock(block.html, tag: "h2")
-            } else { html += block.html }
+        for line in titleLines {
+            let candidate = withoutClassificationTags(String(line))
+            if !candidate.isEmpty { return String(candidate.prefix(64)) }
         }
-        return html
+        return attachments.isEmpty ? "未命名笔记" : "图片笔记"
     }
+
+    func body(title: String) -> String {
+        let explicit = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heading = explicit.isEmpty ? expectedTitle : explicit
+        let styleOriginal = heading != nil && blocks.first?.shortParagraph == true && blocks.first?.text == heading
+        var body = heading.map { styleOriginal ? "" : "<h1>\(escapeHTML($0))</h1>" } ?? ""
+        for (index, block) in blocks.enumerated() {
+            body += index == 0 && styleOriginal ? wrapBlock(block.html, tag: "h1") : block.html
+        }
+        return body
+    }
+
     var expectedTitle: String? {
-        guard let first = blocks.first, first.shortParagraph, !first.text.isEmpty, first.text.count <= 70 else { return nil }
-        return first.text
+        guard let firstLine = titleLines.first else { return displayTitle }
+        let raw = String(firstLine).trimmingCharacters(in: .whitespacesAndNewlines)
+        if withoutClassificationTags(raw) != raw { return displayTitle }
+        if let first = blocks.first, first.shortParagraph, !first.text.isEmpty, first.text.count <= 70 {
+            return first.text
+        }
+        return nil
     }
 }
 

@@ -285,7 +285,11 @@ enum Shelf: Hashable {
                 aiErrors[memo.id] = nil
                 do {
                     let value = try await TitleAI.title(config, text: memo.text)
-                    if !manuallyTitled.contains(memo.id) { titles[memo.id] = value; succeeded += 1 }
+                    let clean = memo.withoutClassificationTags(value)
+                    if !manuallyTitled.contains(memo.id) {
+                        titles[memo.id] = clean.isEmpty ? memo.displayTitle : clean
+                        succeeded += 1
+                    }
                 } catch { aiErrors[memo.id] = error.localizedDescription }
                 notice = "正在生成 \(index + 1) / \(batch.count) 个标题…"
             }
