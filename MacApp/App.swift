@@ -54,6 +54,7 @@ struct AITitleProposal: Identifiable, Equatable {
     let id: String
     let original: String
     let suggested: String
+    let recommendsChange: Bool
     var status: Status = .pending
 }
 
@@ -67,7 +68,6 @@ struct AITitleProposal: Identifiable, Equatable {
     @Published private(set) var imported: Set<String> = []
     @Published var expanded: Set<String> = []
     @Published var titles: [String: String] = [:]
-    @Published var manuallyTitled: Set<String> = []
     @Published var routes: [String: String] = [:]
     @Published var pathOverrides: [String: String] = [:]
     @Published var layout = Layout(rawValue: UserDefaults.standard.string(forKey: "folderLayout") ?? "") ?? .grouped {
@@ -91,6 +91,7 @@ struct AITitleProposal: Identifiable, Equatable {
     @Published var results: [String: ImportResult] = [:]
     @Published var aiErrors: [String: String] = [:]
     @Published private(set) var aiReview: [AITitleProposal] = []
+    @Published private(set) var aiReviewCycle = 0
     @Published var aiEnabled = UserDefaults.standard.bool(forKey: "aiEnabled")
     @Published var ai = AIConfig(
         format: AIProtocol(rawValue: UserDefaults.standard.string(forKey: "aiFormat") ?? "") ?? .openAI,
@@ -170,7 +171,6 @@ struct AITitleProposal: Identifiable, Equatable {
                 checked = []
                 expanded = []
                 titles = [:]
-                manuallyTitled = []
                 routes = [:]
                 pathOverrides = [:]
                 results = [:]
@@ -273,11 +273,10 @@ struct AITitleProposal: Identifiable, Equatable {
         let title = normalizedTitle(draft)
         titles[id] = title
         aiErrors[id] = nil
-        if title.isEmpty { manuallyTitled.remove(id) } else { manuallyTitled.insert(id) }
     }
 
     var titleCandidates: [Memo] {
-        selected.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !manuallyTitled.contains($0.id) }
+        selected.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
     private func currentTitle(_ memo: Memo) -> String {
         let title = titles[memo.id] ?? ""
@@ -293,20 +292,25 @@ struct AITitleProposal: Identifiable, Equatable {
         let config = ai
         generating = true
         notice = "正在生成 0 / \(batch.count) 个标题…"
+        for item in batch { aiErrors[item.memo.id] = nil }
         Task {
-            var proposals: [AITitleProposal] = []
-            for (index, item) in batch.enumerated() {
-                let memo = item.memo
-                aiErrors[memo.id] = nil
-                do {
-                    let value = try await TitleAI.title(config, text: memo.text)
-                    let clean = memo.withoutClassificationTags(value)
-                    let suggestion = normalizedTitle(clean.isEmpty ? memo.displayTitle : clean)
-                    let changed = manuallyTitled.contains(memo.id) || currentTitle(memo) != item.original
-                    proposals.append(.init(id: memo.id, original: item.original, suggested: suggestion,
-                                           status: changed ? .conflict : .pending))
-                } catch { aiErrors[memo.id] = error.localizedDescription }
-                notice = "正在生成 \(index + 1) / \(batch.count) 个标题…"
+            let inputs = batch.enumerated().map { index, item in
+                TitleAI.NoteInput(id: index, original: item.original, text: item.memo.text)
+            }
+            let result = await TitleAI.generate(config, notes: inputs) { [weak self] result in
+                self?.notice = "正在批量生成 \(result.completed) / \(batch.count) 个标题…"
+            }
+            let proposals = batch.enumerated().compactMap { index, item -> AITitleProposal? in
+                guard let value = result.suggestions[index] else {
+                    aiErrors[item.memo.id] = result.failures[index] ?? "未生成标题。"
+                    return nil
+                }
+                let clean = item.memo.withoutClassificationTags(value.title)
+                let suggestion = normalizedTitle(clean.isEmpty ? item.original : clean)
+                let changed = currentTitle(item.memo) != item.original
+                return AITitleProposal(id: item.memo.id, original: item.original, suggested: suggestion,
+                                       recommendsChange: value.recommend && suggestion != item.original,
+                                       status: changed ? .conflict : .pending)
             }
             let refreshed = Set(proposals.map(\.id))
             aiReview = aiReview.filter { !refreshed.contains($0.id) && $0.status == .pending } + proposals
@@ -314,7 +318,7 @@ struct AITitleProposal: Identifiable, Equatable {
             let failed = batch.count - proposals.count
             notice = failed == 0 ? "已生成 \(proposals.count) 个标题，等待审阅。"
                 : "已生成 \(proposals.count) 个标题，\(failed) 条生成失败。"
-            if !proposals.isEmpty { onReviewReady() }
+            if !proposals.isEmpty { aiReviewCycle += 1; onReviewReady() }
         }
     }
 
@@ -326,8 +330,7 @@ struct AITitleProposal: Identifiable, Equatable {
         var conflicts = 0
         for index in review.indices where ids.contains(review[index].id) && review[index].status == .pending {
             let proposal = review[index]
-            guard let memo = byID[proposal.id], !manuallyTitled.contains(proposal.id),
-                  currentTitle(memo) == proposal.original else {
+            guard let memo = byID[proposal.id], currentTitle(memo) == proposal.original else {
                 review[index].status = .conflict
                 conflicts += 1
                 continue
@@ -409,7 +412,7 @@ struct DeskView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("会把这些文章的正文文字发送到 \(desk.ai.endpoint?.host ?? "所配置的服务")。图片和已有手动标题不会发送。")
+            Text("会把所选文章的当前标题和正文摘录分批发送到 \(desk.ai.endpoint?.host ?? "所配置的服务")。图片和附件不会发送。")
         }
         .popover(isPresented: $choosingPath, arrowEdge: .bottom) { destinationSettings }
         .sheet(isPresented: $renamingBatch) { BatchTitles(desk: desk, memos: desk.selected) }
@@ -840,10 +843,18 @@ struct BatchTitles: View {
 }
 
 struct AITitleReview: View {
+    private enum Filter: String, CaseIterable, Identifiable {
+        case suggested = "建议更改", all = "全部标题"
+        var id: Self { self }
+    }
     @ObservedObject var desk: Desk
+    @State private var filter: Filter = .suggested
     @State private var selection: Set<String> = []
 
-    private var pending: Set<String> { Set(desk.aiReview.filter { $0.status == .pending }.map(\.id)) }
+    private var visible: [AITitleProposal] {
+        filter == .all ? desk.aiReview : desk.aiReview.filter(\.recommendsChange)
+    }
+    private var pending: Set<String> { Set(visible.filter { $0.status == .pending }.map(\.id)) }
     private var selected: Set<String> { selection.intersection(pending) }
     private var applied: Int { desk.aiReview.count { $0.status == .applied } }
     private var allSelected: Bool { !pending.isEmpty && pending.isSubset(of: selection) }
@@ -852,13 +863,25 @@ struct AITitleReview: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("审阅 AI 标题").font(.system(size: 27, weight: .semibold, design: .serif))
-                Text("对照生成结果，点勾后才会替换标题。")
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                HStack(spacing: 14) {
+                    Text("只在你确认后替换标题。")
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("查看范围", selection: $filter) {
+                        ForEach(Filter.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 210)
+                }
             }.padding(23)
             Divider()
-            if desk.aiReview.isEmpty {
-                ContentUnavailableView("暂无待审阅的标题", systemImage: "sparkles")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if visible.isEmpty {
+                if desk.aiReview.isEmpty {
+                    ContentUnavailableView("暂无待审阅的标题", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView("没有建议更改的标题", systemImage: "checkmark.circle",
+                                           description: Text("切换到「全部标题」查看所有候选。"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 HStack(spacing: 15) {
                     Toggle(isOn: Binding(get: { allSelected }, set: { on in
@@ -874,7 +897,7 @@ struct AITitleReview: View {
                 .padding(.horizontal, 22).padding(.vertical, 9)
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(desk.aiReview) { proposal in row(proposal) }
+                        ForEach(visible) { proposal in row(proposal) }
                     }.padding(.horizontal, 15).padding(.bottom, 16)
                 }
             }
@@ -895,6 +918,7 @@ struct AITitleReview: View {
         .frame(minWidth: 620, minHeight: 385)
         .background(Ink.canvas)
         .onChange(of: pending) { _, available in selection.formIntersection(available) }
+        .onChange(of: desk.aiReviewCycle) { _, _ in filter = .suggested; selection.removeAll() }
     }
 
     private func row(_ proposal: AITitleProposal) -> some View {
