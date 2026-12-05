@@ -6,9 +6,9 @@
   <key>CFBundleName</key><string>迁移至苹果备忘录</string>
   <key>CFBundleDisplayName</key><string>迁移至苹果备忘录</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.5</string>
-  <key>CFBundleVersion</key><string>6</string>
-  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>CFBundleShortVersionString</key><string>0.1.6</string>
+  <key>CFBundleVersion</key><string>7</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleIconFile</key><string>AppIcon-Mint.icns</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>迁移至苹果备忘录需要控制苹果备忘录，以创建你选定的文件夹、笔记和附件。</string>

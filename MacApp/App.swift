@@ -89,13 +89,18 @@ enum Shelf: Hashable {
         model: UserDefaults.standard.string(forKey: "aiModel") ?? "",
         key: ""
     )
+    private static let lastPlatformKey = "lastSourcePlatform"
     private var loadedKey = false
     private let keyFile: AIKeyFile
+    private let platformDefaults: UserDefaults
     let writer: NotesWriter
 
-    init(keyFile: AIKeyFile = AIKeyFile(), writer: NotesWriter = NotesWriter()) {
+    init(keyFile: AIKeyFile = AIKeyFile(), writer: NotesWriter = NotesWriter(),
+         platformDefaults: UserDefaults = .standard) {
         self.keyFile = keyFile
         self.writer = writer
+        self.platformDefaults = platformDefaults
+        platform = platformDefaults.string(forKey: Self.lastPlatformKey).flatMap(SourcePlatform.init(rawValue:))
     }
 
     var memos: [Memo] { source?.memos ?? [] }
@@ -134,6 +139,7 @@ enum Shelf: Hashable {
     func selectPlatform(_ platform: SourcePlatform?) {
         guard !working, source == nil else { return }
         self.platform = platform
+        if let platform { platformDefaults.set(platform.rawValue, forKey: Self.lastPlatformKey) }
         notice = ""
     }
 
@@ -146,6 +152,7 @@ enum Shelf: Hashable {
             defer { loading = false }
             do {
                 let loaded = try await Task.detached(priority: .userInitiated) { try chosen.read(url) }.value
+                platformDefaults.set(chosen.rawValue, forKey: Self.lastPlatformKey)
                 source = loaded
                 shelf = .all
                 tagFilters = []
@@ -298,20 +305,25 @@ struct DeskView: View {
     @State private var renamingBatch = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar.frame(width: 228)
-            Rectangle().fill(Ink.line).frame(width: 1)
-            VStack(spacing: 0) {
-                header
-                Rectangle().fill(Ink.line).frame(height: 1)
-                if desk.source != nil { memoList }
-                else if let platform = desk.platform { empty(for: platform) }
-                else { platformPicker }
-                statusBar
+        Group {
+            if let platform = desk.platform {
+                HStack(spacing: 0) {
+                    sidebar.frame(width: 228)
+                    Rectangle().fill(Ink.line).frame(width: 1)
+                    VStack(spacing: 0) {
+                        header
+                        Rectangle().fill(Ink.line).frame(height: 1)
+                        if desk.source != nil { memoList }
+                        else { empty(for: platform) }
+                        statusBar
+                    }
+                }
+            } else {
+                platformPicker
             }
-            .background(Ink.canvas)
         }
-        .frame(minWidth: 850, minHeight: 600)
+        .frame(minWidth: desk.platform == nil ? 570 : 850, minHeight: desk.platform == nil ? 465 : 600)
+        .background(Ink.canvas)
         .tint(Ink.green)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.zip, .folder, .html]) { result in
             switch result {
@@ -455,7 +467,7 @@ struct DeskView: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(desk.platform == nil ? "选择来源平台" : "导入工作台")
+                    Text("导入工作台")
                         .font(.system(size: 30, weight: .medium, design: .serif))
                     if let source = desk.source {
                         Text(source.name + "  ·  \(desk.memos.count) 条 MEMO")
@@ -486,10 +498,13 @@ struct DeskView: View {
 
     private var platformPicker: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 17) {
-                Text("你的笔记来自哪里？")
-                    .font(.system(size: 22, weight: .semibold, design: .serif))
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 205, maximum: 250), spacing: 14)], alignment: .leading, spacing: 14) {
+            VStack(spacing: 23) {
+                Image(nsImage: AppName.icon)
+                    .resizable().scaledToFit().frame(width: 76, height: 76)
+                    .accessibilityHidden(true)
+                Text("选择来源平台")
+                    .font(.system(size: 28, weight: .semibold, design: .serif))
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 312), spacing: 14)], alignment: .leading, spacing: 14) {
                     ForEach(SourcePlatform.allCases) { platform in
                         Button { desk.selectPlatform(platform) } label: {
                             VStack(alignment: .leading, spacing: 12) {
@@ -513,10 +528,10 @@ struct DeskView: View {
                         }.buttonStyle(.plain).accessibilityHint("继续选择备份")
                     }
                 }
+                .frame(maxWidth: SourcePlatform.allCases.count == 1 ? 310 : 650)
             }
-            .frame(maxWidth: 500, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.horizontal, 29).padding(.top, 62).padding(.bottom, 27)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 28).padding(.top, 88).padding(.bottom, 32)
         }
     }
 
