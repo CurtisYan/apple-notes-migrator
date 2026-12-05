@@ -10,18 +10,13 @@
 
 | 来源 | 写作、导出与迁移说明 | 独立 Python 文件 |
 | --- | --- | --- |
-| flomo（浮墨） | [渠道说明](docs/platforms/flomo.md) | [查看 flomo_import.py](flomo_import.py) · [直接下载 .py](https://raw.githubusercontent.com/CurtisYan/apple-notes-migrator/main/flomo_import.py) |
+| flomo（浮墨） | [Flomo 渠道说明](docs/platforms/flomo.md) | [flomo_import.py](flomo_import.py) |
 
 ## 只下载 Python 脚本
 
-想在自己的项目使用 flomo 导入逻辑，可以只下载 `flomo_import.py`，无需下载整个仓库或安装 Mac App。使用 Python 3.9+，无需额外 Python 包。写入苹果备忘录需要 macOS。
+从上表选择来源平台，单独下载对应的 Python 文件，即可在命令行运行，或将它作为模块用于自己的项目。无需下载整个仓库或安装 Mac App。写入苹果备忘录需要 macOS。
 
-```sh
-python3 flomo_import.py ~/Downloads/flomo.zip --layout grouped
-python3 flomo_import.py ~/Downloads/flomo.zip --layout grouped --import
-```
-
-第一行只预览，第二行才写入。也可传解压后的文件夹或汇总 HTML。用 `--help` 查看账户、目标文件夹、标签和无标签笔记的选项。作为 Python 模块使用的示例见 [flomo 渠道说明](docs/platforms/flomo.md#只下载-python-文件)。
+各平台的导出格式、Python 版本要求、运行示例和可用参数，请参阅该平台的渠道说明。建议先预览导入结果，确认后再写入备忘录。
 
 ## Mac 应用
 
