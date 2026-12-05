@@ -11,7 +11,7 @@ enum UntaggedPlacement: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-struct Destination: Sendable {
+struct Destination: Hashable, Sendable {
     let account: String
     let components: [String]
     var label: String {
@@ -34,6 +34,7 @@ struct ImportItem: Sendable {
     let memo: Memo
     let title: String
     let destination: Destination
+    var allowDuplicate = false
 }
 
 struct ImportResult: Sendable {
@@ -47,11 +48,53 @@ actor NotesWriter {
     private struct Receipt: Codable {
         let id: String
         var phase: String
+        var memoID: String?
     }
     private let storage: URL
     private var busy = false
     init(storage: URL? = nil) {
         self.storage = storage ?? URL.applicationSupportDirectory.appendingPathComponent("Flomo to Notes", isDirectory: true)
+    }
+
+    private var receiptsFile: URL { storage.appendingPathComponent("imports.json") }
+
+    private func loadReceipts() throws -> [String: Receipt] {
+        guard FileManager.default.fileExists(atPath: receiptsFile.path) else { return [:] }
+        return try JSONDecoder().decode([String: Receipt].self, from: Data(contentsOf: receiptsFile))
+    }
+
+    private static func receiptKey(folderID: String, memoID: String) -> String {
+        SHA256.hash(data: Data((folderID + "\u{0}" + memoID).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    func history(for memoIDs: [String: Destination]) throws -> Set<String> {
+        var receipts = try loadReceipts()
+        var seen = Set(receipts.values.compactMap { $0.phase == "complete" ? $0.memoID : nil })
+            .intersection(Set(memoIDs.keys))
+        var unresolved = Set(receipts.values.filter { $0.phase == "complete" && $0.memoID == nil }.map(\.id))
+        guard !unresolved.isEmpty else { return seen }
+        var folders: [Destination: String] = [:]
+        var changed = false
+        for (memoID, destination) in memoIDs where !seen.contains(memoID) && !unresolved.isEmpty {
+            let folderID: String
+            if let cached = folders[destination] { folderID = cached }
+            else {
+                folderID = try Self.script(Self.folderScript, [destination.account, "lookup"] + destination.components)
+                folders[destination] = folderID
+            }
+            if folderID.isEmpty { continue }
+            let key = Self.receiptKey(folderID: folderID, memoID: memoID)
+            if var old = receipts[key], old.phase == "complete" {
+                old.memoID = memoID
+                receipts[key] = old
+                unresolved.remove(old.id)
+                seen.insert(memoID)
+                changed = true
+            }
+        }
+        if changed { try JSONEncoder().encode(receipts).write(to: receiptsFile, options: .atomic) }
+        return seen
     }
 
     func run(_ items: [ImportItem], update: @Sendable (ImportResult) async -> Void) async {
@@ -92,28 +135,38 @@ actor NotesWriter {
         let workspace = manager.temporaryDirectory.appendingPathComponent("flomo-write-\(UUID().uuidString)")
         try manager.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: workspace) }
-        let folderID = try Self.script(Self.folderScript, [item.destination.account] + entries)
-        let key = SHA256.hash(data: Data((folderID + "\u{0}" + memo.id).utf8)).map { String(format: "%02x", $0) }.joined()
-        let receiptsFile = storage.appendingPathComponent("imports.json")
-        var receipts: [String: Receipt] = [:]
-        if manager.fileExists(atPath: receiptsFile.path) {
-            receipts = try JSONDecoder().decode([String: Receipt].self, from: Data(contentsOf: receiptsFile))
+        var receipts = try loadReceipts()
+        if !item.allowDuplicate && receipts.values.contains(where: { $0.phase == "complete" && $0.memoID == memo.id }) {
+            return true
         }
+        let folderID = try Self.script(Self.folderScript, [item.destination.account, "create"] + entries)
+        let baseKey = Self.receiptKey(folderID: folderID, memoID: memo.id)
+        let key = item.allowDuplicate && receipts[baseKey]?.phase == "complete" ? baseKey + "-repeat" : baseKey
         func save(_ receipt: Receipt) throws {
             receipts[key] = receipt
             try JSONEncoder().encode(receipts).write(to: receiptsFile, options: .atomic)
         }
+        // Notes truncates long display titles. The marker must round-trip exactly.
+        let marker = key == baseKey ? "flomo-pending-" + baseKey : "flomo-repeat-" + baseKey.prefix(48)
         var receipt = receipts[key]
-        if let existing = receipt {
-            let actual = try Self.script(Self.existsScript, [existing.id, folderID])
-            if actual == "true", existing.phase == "complete" { return true }
-            if actual == "false" { receipt = nil }
+        if var existing = receipt {
+            if existing.phase == "complete" {
+                if !item.allowDuplicate {
+                    existing.memoID = memo.id
+                    try save(existing)
+                    return true
+                }
+                receipt = nil
+            } else {
+                let actual = try Self.script(Self.existsScript, [existing.id, folderID])
+                if actual == "false" { receipt = nil }
+            }
         }
         if receipt == nil {
-            let marker = "flomo-pending-" + key
             let id = try Self.script(Self.createScript, [folderID, marker])
-            receipt = Receipt(id: id, phase: "created")
-            try save(receipt!)
+            let created = Receipt(id: id, phase: "created", memoID: memo.id)
+            try save(created)
+            receipt = created
         }
         guard var current = receipt else { throw AppFailure("无法确认新笔记。") }
         if current.phase == "created" {
@@ -121,7 +174,7 @@ actor NotesWriter {
             try memo.body(title: item.title).write(to: body, atomically: true, encoding: .utf8)
             let explicit = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let expected = explicit.isEmpty ? (memo.expectedTitle ?? "") : explicit
-            try Self.script(Self.bodyScript, [current.id, body.path, expected, "flomo-pending-" + key])
+            try Self.script(Self.bodyScript, [current.id, body.path, expected, marker])
             current.phase = "body"
             try save(current)
         }
@@ -137,6 +190,7 @@ actor NotesWriter {
         let count = try Self.script(Self.countScript, [current.id])
         guard Int(count) == memo.attachments.count else { throw AppFailure("写入后附件数量不一致。") }
         current.phase = "complete"
+        current.memoID = memo.id
         try save(current)
         return false
     }
@@ -170,14 +224,15 @@ actor NotesWriter {
 
     private static let folderScript = """
     set accountName to item 1 of argv
+    set createFolders to item 2 of argv is "create"
     tell application "Notes"
       if accountName is "" then
         set targetAccount to default account
       else
         set targetAccount to account accountName
       end if
-      if (count argv) is 1 then return id of default folder of targetAccount
-      set componentName to item 2 of argv
+      if (count argv) is 2 then return id of default folder of targetAccount
+      set componentName to item 3 of argv
       set matches to every folder of targetAccount whose name is componentName
       set topMatches to {}
       repeat with f in matches
@@ -185,15 +240,17 @@ actor NotesWriter {
       end repeat
       if (count topMatches) > 1 then error "账户下有多个同名文件夹，请重命名后再导入。"
       if (count topMatches) is 0 then
+        if not createFolders then return ""
         set targetFolder to make new folder at targetAccount with properties {name:componentName}
       else
         set targetFolder to item 1 of topMatches
       end if
-      repeat with i from 3 to count argv
+      repeat with i from 4 to count argv
         set componentName to item i of argv
         set matches to every folder of targetFolder whose name is componentName
         if (count matches) > 1 then error "有多个同名子文件夹，请重命名后再导入。"
         if (count matches) is 0 then
+          if not createFolders then return ""
           set targetFolder to make new folder at targetFolder with properties {name:componentName}
         else
           set targetFolder to item 1 of matches

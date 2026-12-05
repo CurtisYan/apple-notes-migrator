@@ -15,18 +15,23 @@ private enum Ink {
     static let green = Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         ? NSColor(calibratedRed: 0.61, green: 0.79, blue: 0.62, alpha: 1)
         : NSColor(calibratedRed: 0.11, green: 0.30, blue: 0.21, alpha: 1) })
+    static let importedCard = Color(nsColor: .windowBackgroundColor)
     static let line = Color.primary.opacity(0.10)
     static let action = Color(red: 0.15, green: 0.34, blue: 0.24)
 }
 
 private enum AppName {
     static let display = "迁移至苹果备忘录"
+    private static let bundledIcon = Bundle.main.url(forResource: "BrandIcon", withExtension: "png")
+        .flatMap(NSImage.init(contentsOf:))
+    static var icon: NSImage { bundledIcon ?? NSApplication.shared.applicationIconImage }
 }
 
 enum SourcePlatform: String, CaseIterable, Identifiable, Sendable {
     case flomo
     var id: Self { self }
     var name: String { rawValue }
+    var backupLabel: String { "选择 " + name + " 备份" }
     var summary: String {
         switch self {
         case .flomo: "浮墨笔记 · ZIP、导出文件夹或 HTML"
@@ -41,7 +46,7 @@ enum SourcePlatform: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum Shelf: Hashable {
-    case all, untagged, filtered, tag(String)
+    case all, pending, imported, untagged, filtered, tag(String)
 }
 
 @MainActor final class Desk: ObservableObject {
@@ -51,6 +56,7 @@ enum Shelf: Hashable {
     @Published var query = ""
     @Published var tagFilters: Set<String> = []
     @Published var checked: Set<String> = []
+    @Published private(set) var imported: Set<String> = []
     @Published var expanded: Set<String> = []
     @Published var titles: [String: String] = [:]
     @Published var manuallyTitled: Set<String> = []
@@ -85,9 +91,12 @@ enum Shelf: Hashable {
     )
     private var loadedKey = false
     private let keyFile: AIKeyFile
-    let writer = NotesWriter()
+    let writer: NotesWriter
 
-    init(keyFile: AIKeyFile = AIKeyFile()) { self.keyFile = keyFile }
+    init(keyFile: AIKeyFile = AIKeyFile(), writer: NotesWriter = NotesWriter()) {
+        self.keyFile = keyFile
+        self.writer = writer
+    }
 
     var memos: [Memo] { source?.memos ?? [] }
     var tags: [String] {
@@ -105,13 +114,17 @@ enum Shelf: Hashable {
         }
     }
     var selected: [Memo] { visible.filter { checked.contains($0.id) } }
-    var everythingVisibleChecked: Bool { !visible.isEmpty && visible.allSatisfy { checked.contains($0.id) } }
+    var visiblePendingIDs: Set<String> { Set(visible.map(\.id)).subtracting(imported) }
+    var everythingVisibleChecked: Bool { !visiblePendingIDs.isEmpty && visiblePendingIDs.isSubset(of: checked) }
+    var selectedRepeatCount: Int { selected.count { imported.contains($0.id) } }
     var working: Bool { loading || importing || generating }
     var missingCount: Int { memos.reduce(0) { $0 + $1.missing.count } }
 
     func matches(_ memo: Memo, _ shelf: Shelf) -> Bool {
         switch shelf {
         case .all: true
+        case .pending: !imported.contains(memo.id)
+        case .imported: imported.contains(memo.id)
         case .untagged: memo.tags.isEmpty
         case .filtered: tagFilters.contains { matches(memo, .tag($0)) }
         case .tag(let path): memo.tags.contains { $0 == path || $0.hasPrefix(path + "/") }
@@ -137,7 +150,8 @@ enum Shelf: Hashable {
                 shelf = .all
                 tagFilters = []
                 query = ""
-                checked = Set(loaded.memos.map(\.id))
+                imported = []
+                checked = []
                 expanded = []
                 titles = [:]
                 manuallyTitled = []
@@ -145,6 +159,11 @@ enum Shelf: Hashable {
                 pathOverrides = [:]
                 results = [:]
                 aiErrors = [:]
+                let destinations = Dictionary(uniqueKeysWithValues: loaded.memos.map { ($0.id, destination($0)) })
+                do { imported = try await writer.history(for: destinations) }
+                catch { notice = "无法核对旧导入记录：" + error.localizedDescription }
+                checked = Set(loaded.memos.map(\.id)).subtracting(imported)
+                if notice.hasPrefix("无法核对") { return }
                 notice = missingCount > 0 ? "发现 \(missingCount) 个缺失附件，相关条目会在导入结果中标出。" : ""
             } catch { notice = error.localizedDescription }
         }
@@ -155,8 +174,8 @@ enum Shelf: Hashable {
     }
 
     func checkVisible() {
-        if everythingVisibleChecked { checked.subtract(visible.map(\.id)) }
-        else { checked.formUnion(visible.map(\.id)) }
+        if everythingVisibleChecked { checked.subtract(visiblePendingIDs) }
+        else { checked.formUnion(visiblePendingIDs) }
     }
 
     func choices(_ memo: Memo) -> [String] {
@@ -180,13 +199,16 @@ enum Shelf: Hashable {
                                    tagPath: memo.tags.isEmpty ? "未分类" : (override.isEmpty ? route : override),
                                    isUntagged: memo.tags.isEmpty, untaggedPlacement: untaggedPlacement)
     }
-    func importPicked() {
+    func importPicked(allowDuplicates: Bool = false) {
         guard !working, let source, !selected.isEmpty else { return }
         if layout == .grouped && folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             notice = "请输入根文件夹名称。"
             return
         }
-        let batch = selected.map { ImportItem(memo: $0, title: titles[$0.id] ?? "", destination: destination($0)) }
+        let batch = selected.map {
+            ImportItem(memo: $0, title: titles[$0.id] ?? "", destination: destination($0),
+                       allowDuplicate: allowDuplicates && imported.contains($0.id))
+        }
         importing = true
         for item in batch { results[item.memo.id] = nil }
         notice = "正在导入 0 / \(batch.count)…"
@@ -201,6 +223,10 @@ enum Shelf: Hashable {
     }
     private func report(_ result: ImportResult, batch: [ImportItem]) {
         results[result.id] = result
+        if result.kind != .failed {
+            imported.insert(result.id)
+            checked.remove(result.id)
+        }
         let finished = batch.filter { results[$0.memo.id] != nil }.count
         notice = "正在导入 \(finished) / \(batch.count)…"
     }
@@ -300,11 +326,20 @@ struct DeskView: View {
             return true
         } isTargeted: { hovering = $0 }
         .overlay { if hovering { RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.green, lineWidth: 3).padding(5).allowsHitTesting(false) } }
-        .confirmationDialog("写入苹果备忘录", isPresented: $confirmImport, titleVisibility: .visible) {
-            Button("导入 \(desk.selected.count) 条") { desk.importPicked() }
+        .confirmationDialog(desk.selectedRepeatCount > 0 ? "再次导入已导入的笔记？" : "写入苹果备忘录",
+                            isPresented: $confirmImport, titleVisibility: .visible) {
+            if desk.selectedRepeatCount > 0 {
+                Button("继续导入并创建副本") { desk.importPicked(allowDuplicates: true) }
+            } else {
+                Button("导入 \(desk.selected.count) 条") { desk.importPicked() }
+            }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将使用 \(desk.account.isEmpty ? "备忘录默认账户" : desk.account)，复用同一路径的现有文件夹。请先核对各条笔记下方的目标路径。")
+            if desk.selectedRepeatCount > 0 {
+                Text("选中的 \(desk.selected.count) 条笔记中，有 \(desk.selectedRepeatCount) 条已有导入记录。继续会为这些笔记创建新的副本。")
+            } else {
+                Text("将使用 \(desk.account.isEmpty ? "备忘录默认账户" : desk.account)。请先核对各条笔记下方的目标路径。")
+            }
         }
         .confirmationDialog("为所选文章生成标题", isPresented: $confirmAI, titleVisibility: .visible) {
             Button("生成 \(desk.titleCandidates.count) 个标题") { desk.generatePicked() }
@@ -319,7 +354,7 @@ struct DeskView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 17) {
             HStack(spacing: 11) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
+                Image(nsImage: AppName.icon)
                     .resizable().scaledToFit().frame(width: 42, height: 42)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
@@ -329,7 +364,7 @@ struct DeskView: View {
                     }
                 }
             }.padding(.horizontal, 17).padding(.top, 17)
-            if desk.platform != nil {
+            if let platform = desk.platform {
                 if desk.source == nil {
                     Button { desk.selectPlatform(nil) } label: {
                         Label("返回平台选择", systemImage: "chevron.left")
@@ -340,7 +375,7 @@ struct DeskView: View {
                     .padding(.horizontal, 21)
                 }
                 Button { picking = true } label: {
-                    Label("打开导出文件", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
+                    Label(platform.backupLabel, systemImage: "folder").frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(PaperButton(emphasis: false)).disabled(desk.working).padding(.horizontal, 15)
             }
@@ -349,6 +384,8 @@ struct DeskView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
                         shelfRow("全部文章", icon: "square.stack", for: .all)
+                        shelfRow("待导入", icon: "circle.dashed", for: .pending)
+                        shelfRow("已导入", icon: "checkmark.circle", for: .imported)
                         shelfRow("未打标签", icon: "tray", for: .untagged)
                         if !desk.tags.isEmpty {
                             HStack {
@@ -452,28 +489,29 @@ struct DeskView: View {
             VStack(alignment: .leading, spacing: 17) {
                 Text("你的笔记来自哪里？")
                     .font(.system(size: 22, weight: .semibold, design: .serif))
-                ForEach(SourcePlatform.allCases) { platform in
-                    Button {
-                        desk.selectPlatform(platform)
-                    } label: {
-                        HStack(spacing: 15) {
-                            Image(systemName: "note.text")
-                                .font(.system(size: 19, weight: .medium))
-                                .foregroundStyle(Ink.green)
-                                .frame(width: 46, height: 46)
-                                .background(Ink.sidebar, in: RoundedRectangle(cornerRadius: 12))
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(platform.name).font(.system(size: 17, weight: .semibold))
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 205, maximum: 250), spacing: 14)], alignment: .leading, spacing: 14) {
+                    ForEach(SourcePlatform.allCases) { platform in
+                        Button { desk.selectPlatform(platform) } label: {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Image(systemName: "note.text")
+                                        .font(.system(size: 23, weight: .medium)).foregroundStyle(Ink.green)
+                                        .frame(width: 48, height: 48)
+                                        .background(Ink.sidebar, in: RoundedRectangle(cornerRadius: 12))
+                                    Spacer()
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.green)
+                                }
+                                Spacer(minLength: 12)
+                                Text(platform.name).font(.system(size: 21, weight: .semibold))
                                 Text(platform.summary).font(.system(size: 12)).foregroundStyle(.secondary)
                             }
-                            Spacer(minLength: 18)
-                            Image(systemName: "arrow.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.green)
-                        }
-                        .padding(16)
-                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 13))
-                        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Ink.green.opacity(0.23)) }
-                        .contentShape(RoundedRectangle(cornerRadius: 13))
-                    }.buttonStyle(.plain).accessibilityHint("继续选择导出文件")
+                            .padding(17).frame(height: 154)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 15))
+                            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Ink.green.opacity(0.27)) }
+                            .contentShape(RoundedRectangle(cornerRadius: 15))
+                        }.buttonStyle(.plain).accessibilityHint("继续选择备份")
+                    }
                 }
             }
             .frame(maxWidth: 500, alignment: .leading)
@@ -495,7 +533,7 @@ struct DeskView: View {
                 Text("拖入 \(platform.name) 导出的 ZIP").font(.system(size: 23, weight: .semibold, design: .serif))
                 Text("也可以选择已解压的导出文件夹，或汇总 HTML。")
                     .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button { picking = true } label: { Text("选择导出文件").padding(.horizontal, 7) }
+                Button { picking = true } label: { Text(platform.backupLabel).padding(.horizontal, 7) }
                     .buttonStyle(PaperButton(emphasis: true)).disabled(desk.loading).padding(.top, 3)
             }.padding(.vertical, 49).frame(maxWidth: 470)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 21))
@@ -508,10 +546,10 @@ struct DeskView: View {
     private var memoList: some View {
         VStack(spacing: 0) {
             HStack {
-                Toggle("全选当前列表", isOn: Binding(get: { desk.everythingVisibleChecked }, set: { _ in desk.checkVisible() }))
-                    .toggleStyle(.checkbox).disabled(desk.visible.isEmpty || desk.importing)
+                Toggle("全选待导入", isOn: Binding(get: { desk.everythingVisibleChecked }, set: { _ in desk.checkVisible() }))
+                    .toggleStyle(.checkbox).disabled(desk.visiblePendingIDs.isEmpty || desk.working)
                 Spacer()
-                Text("\(desk.visible.count) 条文章").foregroundStyle(.secondary)
+                Text("\(desk.visible.count) 条文章 · \(desk.visible.count { desk.imported.contains($0.id) }) 条已导入").foregroundStyle(.secondary)
             }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 30).padding(.vertical, 13)
             if desk.visible.isEmpty {
                 ContentUnavailableView("没有匹配的文章", systemImage: "magnifyingglass")
@@ -738,6 +776,7 @@ struct MemoRow: View {
     @State private var editingPath = false
 
     private var expanded: Bool { desk.expanded.contains(memo.id) }
+    private var wasImported: Bool { desk.imported.contains(memo.id) }
     private var overrideTitle: String { desk.titles[memo.id] ?? "" }
     private var pathKey: String { desk.route(memo) }
     private var canEditPath: Bool { !memo.tags.isEmpty }
@@ -824,6 +863,10 @@ struct MemoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 9) {
                         Text(memo.time).monospacedDigit()
+                        if wasImported {
+                            Label("已导入", systemImage: "checkmark.circle.fill")
+                                .fontWeight(.semibold).foregroundStyle(.secondary)
+                        }
                         if !memo.attachments.isEmpty { Label("\(memo.attachments.count)", systemImage: "paperclip").fixedSize() }
                         if !memo.missing.isEmpty { Label("缺少 \(memo.missing.count) 个附件", systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
                     }.font(.system(size: 10)).foregroundStyle(.secondary)
@@ -883,7 +926,8 @@ struct MemoRow: View {
                 }.padding(.vertical, 15).padding(.horizontal, 29)
             }
         }
-        .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
+        .foregroundStyle(wasImported ? Color.secondary : Color.primary)
+        .background(wasImported ? Ink.importedCard : Ink.card, in: RoundedRectangle(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line) }
     }
 }
@@ -1006,8 +1050,15 @@ struct Preferences: View {
     }
 }
 
+final class MigratorAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.applicationIconImage = AppName.icon
+    }
+}
+
 @main
 struct AppleNotesMigratorApp: App {
+    @NSApplicationDelegateAdaptor(MigratorAppDelegate.self) private var appDelegate
     @StateObject private var desk = Desk()
 
     var body: some Scene {

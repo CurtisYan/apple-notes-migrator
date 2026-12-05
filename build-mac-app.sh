@@ -6,7 +6,8 @@ app="${1:-$PWD/迁移至苹果备忘录.app}"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$PWD/work/swift-cache"
 cp MacApp/Info.plist "$app/Contents/Info.plist"
 cp THIRD_PARTY_LICENSE.txt "$app/Contents/Resources/THIRD_PARTY_LICENSE.txt"
-swift -module-cache-path "$PWD/work/swift-cache" MacApp/DrawIcon.swift MacApp/Assets/AppIcon.png "$app/Contents/Resources/TransferIcon.icns"
+cp MacApp/Assets/AppIcon.png "$app/Contents/Resources/BrandIcon.png"
+swift -module-cache-path "$PWD/work/swift-cache" MacApp/DrawIcon.swift MacApp/Assets/AppIcon.png "$app/Contents/Resources/AppIcon-Mint.icns"
 arch="${FLOMO_ARCH:-$(uname -m)}"
 swiftc -O -target "${arch}-apple-macosx15.0" -sdk "$sdk" \
   -module-cache-path "$PWD/work/swift-cache" -import-objc-header MacApp/Archive.h \
