@@ -33,5 +33,3 @@
 要从源码重建，运行 `zsh ./build-mac-app.sh`。这是本机签名构建，尚未做 Apple 公证。
 
 接入新平台或修改现有渠道时，请遵循 [项目规范](PROJECT_STANDARDS.md)。
-
-[查看 Mac App 图标候选](design/icons/README.md)。
