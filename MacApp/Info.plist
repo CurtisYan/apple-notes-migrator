@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>AppleNotesMigrator</string>
+  <key>CFBundleIdentifier</key><string>com.flomo-note-import.desktop</string>
+  <key>CFBundleName</key><string>迁移至苹果备忘录</string>
+  <key>CFBundleDisplayName</key><string>迁移至苹果备忘录</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.4</string>
+  <key>CFBundleVersion</key><string>5</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>CFBundleIconFile</key><string>TransferIcon.icns</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>迁移至苹果备忘录需要控制苹果备忘录，以创建你选定的文件夹、笔记和附件。</string>
+  <key>CFBundleDocumentTypes</key>
+  <array><dict>
+    <key>CFBundleTypeName</key><string>笔记导出文件</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key><array><string>public.zip-archive</string><string>public.html</string></array>
+  </dict></array>
+</dict></plist>
