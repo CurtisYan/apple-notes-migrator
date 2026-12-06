@@ -1,15 +1,18 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 private struct ManagementDrag: Codable, Transferable {
     let ids: Set<String>
+    static let type = UTType(exportedAs: "com.flomo-note-import.management-selection")
+    static let pasteboardType = NSPasteboard.PasteboardType(type.identifier)
 
     static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: .init(exportedAs: "com.flomo-note-import.management-selection"))
+        CodableRepresentation(contentType: type)
     }
 }
 
-private struct ManagementItem: Identifiable {
+private struct ManagementItem: Identifiable, Equatable {
     enum Kind { case folder, note }
     var id: String
     var parent: String
@@ -17,7 +20,7 @@ private struct ManagementItem: Identifiable {
     var kind: Kind
 }
 
-private struct ManagementDemo {
+private struct ManagementDemo: Equatable {
     static let root = "root"
     static let trash = "trash"
     static let rootFolder = ManagementItem(id: root, parent: "", name: "备忘录", kind: .folder)
@@ -60,6 +63,7 @@ private enum ManagementOperation: String, Identifiable {
     case consolidate = "移走笔记并删除文件夹"
     case emptyFolders = "删除空文件夹"
     case trashNotes = "移到最近删除"
+    static let deletions: [Self] = [.emptyFolders, .consolidate, .trashNotes]
     var id: Self { self }
     var needsDestination: Bool { self == .move || self == .consolidate }
     var destructive: Bool { self != .move }
@@ -74,22 +78,35 @@ struct NotesManagementView: View {
     @State private var operation: ManagementOperation?
     @State private var destination = ""
     @State private var status = ""
-    @State private var undoSnapshot: ManagementDemo?
+    @State private var undoHistory: [ManagementDemo] = []
+    @State private var redoHistory: [ManagementDemo] = []
     @State private var dropTarget: String?
 
     private var rows: [ManagementItem] { demo.children(of: folder) }
-    private var chosen: [ManagementItem] { rows.filter { selected.contains($0.id) } }
+    private var visibleTree: [ManagementItem] { demo.contents(of: folder) }
+    private var chosen: [ManagementItem] { topLevelSelection(selected) }
     private var folders: [ManagementItem] { chosen.filter { $0.kind == .folder } }
     private var subtree: [ManagementItem] { folders.flatMap { demo.contents(of: $0.id) } }
     private var path: [ManagementItem] { demo.path(to: folder) }
-    private var possibleDestinations: [ManagementItem] { destinations(for: selected) }
+    private var possibleDestinations: [ManagementItem] {
+        destinations(for: selected, action: operation ?? .move)
+    }
 
-    private func destinations(for ids: Set<String>) -> [ManagementItem] {
-        let selectedFolders = rows.filter { ids.contains($0.id) && $0.kind == .folder }
-        let descendants = selectedFolders.flatMap { demo.contents(of: $0.id).map(\.id) }
-        let unavailable = Set(descendants).union(selectedFolders.map(\.id)).union([folder])
+    private func topLevelSelection(_ ids: Set<String>) -> [ManagementItem] {
+        visibleTree.filter { item in
+            ids.contains(item.id) && !demo.path(to: item.parent).contains { ids.contains($0.id) }
+        }
+    }
+
+    private func destinations(for ids: Set<String>, action: ManagementOperation = .move) -> [ManagementItem] {
+        let items = topLevelSelection(ids)
+        guard !items.isEmpty else { return [] }
+        let selectedFolders = items.filter { $0.kind == .folder }
+        let unavailable = Set(selectedFolders.flatMap { [$0.id] + demo.contents(of: $0.id).map(\.id) })
         return ([ManagementDemo.rootFolder] + demo.contents(of: ManagementDemo.root).filter { $0.kind == .folder })
-            .filter { !unavailable.contains($0.id) }
+            .filter { target in
+                !unavailable.contains(target.id) && (action == .consolidate || items.contains { $0.parent != target.id })
+            }
     }
 
     var body: some View {
@@ -207,70 +224,44 @@ struct NotesManagementView: View {
     }
 
     private var table: some View {
-        Table(rows, selection: $selected) {
-            TableColumn("名称") { item in
-                nameCell(item)
-            }
-            TableColumn("类别") { item in
-                Text(item.kind == .folder ? "文件夹" : "笔记")
-            }
-            .width(min: 72, ideal: 92)
-            TableColumn("内容") { item in
-                if item.kind == .folder {
-                    Text("\(demo.contents(of: item.id).filter { $0.kind == .note }.count) 条笔记")
-                        .monospacedDigit()
-                }
-            }
-            .width(min: 85, ideal: 110)
-        }
-        .tableStyle(.inset(alternatesRowBackgrounds: false))
-        .contextMenu(forSelectionType: String.self) { ids in
-            if !ids.isEmpty {
-                if openableFolder(ids) != nil {
-                    Button("打开") { open(ids) }
-                    Divider()
-                }
-                if folder != ManagementDemo.trash {
-                    Button("移动…") { prepare(.move, ids: ids) }
-                        .disabled(destinations(for: ids).isEmpty)
-                    deleteActions(for: ids)
-                }
-            }
-        } primaryAction: { ids in
-            open(ids)
-        }
-        .onKeyPress(.return) {
-            guard openableFolder(selected) != nil else { return .ignored }
-            open(selected)
-            return .handled
-        }
-        .onKeyPress(.delete) {
-            guard folder != ManagementDemo.trash, !selected.isEmpty else { return .ignored }
-            if canDelete(.trashNotes, ids: selected) { prepare(.trashNotes) }
-            else if canDelete(.emptyFolders, ids: selected) { prepare(.emptyFolders) }
-            else { return .ignored }
-            return .handled
-        }
+        NotesOutline(demo: demo, folder: folder, selection: $selected, open: browse,
+                     requestDrop: { ids, target in
+                         guard canDrop(ids, on: target) else { return false }
+                         prepare(.move, ids: ids, destination: target)
+                         return true
+                     },
+                     canDrop: canDrop, menu: contextMenu, delete: deleteSelection)
     }
 
-    @ViewBuilder private func nameCell(_ item: ManagementItem) -> some View {
-        let label = Label(item.name, systemImage: item.kind == .folder ? "folder" : "doc.text")
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        if folder == ManagementDemo.trash {
-            label
-        } else if item.kind == .folder {
-            dropDestination(item.id) {
-                label.draggable(drag(for: item))
-            }
-        } else {
-            label.draggable(drag(for: item))
-        }
+    private func canDrop(_ ids: Set<String>, on target: String) -> Bool {
+        folder != ManagementDemo.trash && !ids.isEmpty && ids.isSubset(of: Set(visibleTree.map(\.id))) &&
+            destinations(for: ids).contains { $0.id == target }
     }
 
-    private func drag(for item: ManagementItem) -> ManagementDrag {
-        ManagementDrag(ids: selected.contains(item.id) ? selected : [item.id])
+    private func contextMenu(for ids: Set<String>) -> NSMenu? {
+        guard !ids.isEmpty else { return nil }
+        let menu = NSMenu()
+        if ids.count == 1, let item = visibleTree.first(where: { ids.contains($0.id) && $0.kind == .folder }) {
+            menu.addItem(NotesOutline.menuItem("打开") { browse(item.id) })
+            menu.addItem(.separator())
+        }
+        if folder != ManagementDemo.trash {
+            if !destinations(for: ids).isEmpty {
+                menu.addItem(NotesOutline.menuItem("移动…") { prepare(.move, ids: ids) })
+            }
+            for action in ManagementOperation.deletions where canDelete(action, ids: ids) {
+                menu.addItem(NotesOutline.menuItem(action.rawValue) { prepare(action, ids: ids) })
+            }
+        }
+        return menu.items.isEmpty ? nil : menu
+    }
+
+    private func deleteSelection() -> Bool {
+        guard folder != ManagementDemo.trash else { return false }
+        if canDelete(.trashNotes, ids: selected) { prepare(.trashNotes) }
+        else if canDelete(.emptyFolders, ids: selected) { prepare(.emptyFolders) }
+        else { return false }
+        return true
     }
 
     @ViewBuilder private func dropDestination<Content: View>(_ id: String, @ViewBuilder content: () -> Content) -> some View {
@@ -281,9 +272,8 @@ struct NotesManagementView: View {
                 .background(dropTarget == id ? Ink.green.opacity(0.18) : .clear,
                             in: RoundedRectangle(cornerRadius: 7))
                 .dropDestination(for: ManagementDrag.self) { payload, _ in
-                    let ids = payload.first?.ids ?? []
-                    guard !ids.isEmpty, ids.isSubset(of: Set(rows.map(\.id))),
-                          destinations(for: ids).contains(where: { $0.id == id }) else { return false }
+                    let ids = Set(payload.flatMap(\.ids))
+                    guard canDrop(ids, on: id) else { return false }
                     prepare(.move, ids: ids, destination: id)
                     return true
                 } isTargeted: { active in
@@ -293,30 +283,21 @@ struct NotesManagementView: View {
         }
     }
 
-    private func openableFolder(_ ids: Set<String>) -> ManagementItem? {
-        guard ids.count == 1 else { return nil }
-        return rows.first { ids.contains($0.id) && $0.kind == .folder }
-    }
-
-    private func open(_ ids: Set<String>) {
-        if let item = openableFolder(ids) { browse(item.id) }
-    }
-
     @ViewBuilder private func deleteActions(for ids: Set<String>) -> some View {
-        ForEach([ManagementOperation.emptyFolders, .consolidate, .trashNotes]) { action in
+        ForEach(ManagementOperation.deletions) { action in
             Button(action.rawValue, role: .destructive) { prepare(action, ids: ids) }
                 .disabled(!canDelete(action, ids: ids))
         }
     }
 
     private func canDelete(_ action: ManagementOperation, ids: Set<String>) -> Bool {
-        let items = rows.filter { ids.contains($0.id) }
+        let items = topLevelSelection(ids)
         guard !items.isEmpty else { return false }
         switch action {
         case .emptyFolders:
             return items.allSatisfy { $0.kind == .folder && demo.children(of: $0.id).isEmpty }
         case .consolidate:
-            return items.allSatisfy { $0.kind == .folder } && !destinations(for: ids).isEmpty
+            return items.allSatisfy { $0.kind == .folder } && !destinations(for: ids, action: .consolidate).isEmpty
         case .trashNotes:
             return items.allSatisfy { $0.kind == .note }
         case .move:
@@ -327,17 +308,21 @@ struct NotesManagementView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 9) {
             if !status.isEmpty {
-                HStack {
-                    Label(status, systemImage: "checkmark.circle").foregroundStyle(Ink.green)
-                    Spacer()
-                    Button("撤销") { undo() }.disabled(undoSnapshot == nil)
-                }
-                .font(.callout)
+                Label(status, systemImage: "checkmark.circle").foregroundStyle(Ink.green)
+                    .font(.callout)
             }
             HStack {
                 Text(selected.isEmpty ? "\(rows.count) 项" : "已选 \(selected.count) 项")
                     .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                 Spacer()
+                HStack(spacing: 6) {
+                    Button { undo() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
+                        .disabled(undoHistory.isEmpty)
+                    Button { redo() } label: { Label("重做", systemImage: "arrow.uturn.forward") }
+                        .disabled(redoHistory.isEmpty)
+                }
+                .labelStyle(.titleAndIcon)
+                .fixedSize()
                 if folder != ManagementDemo.trash {
                     Menu("删除") { deleteActions(for: selected) }
                         .fixedSize().disabled(chosen.isEmpty)
@@ -418,9 +403,9 @@ struct NotesManagementView: View {
     private func prepare(_ action: ManagementOperation, ids: Set<String>? = nil, destination preferred: String? = nil) {
         let items = ids ?? selected
         guard folder != ManagementDemo.trash,
-              !items.isEmpty, items.isSubset(of: Set(rows.map(\.id))) else { return }
+              !items.isEmpty, items.isSubset(of: Set(visibleTree.map(\.id))) else { return }
         if action.destructive && !canDelete(action, ids: items) { return }
-        let targets = destinations(for: items)
+        let targets = destinations(for: items, action: action)
         if action.needsDestination && targets.isEmpty { return }
         selected = items
         destination = preferred ?? targets.first?.id ?? ""
@@ -434,7 +419,8 @@ struct NotesManagementView: View {
         let subtreeIDs = Set(subtree.map(\.id))
         let removedFolderIDs = Set((folders + subtree).filter { $0.kind == .folder }.map(\.id))
         let result = summary(for: action)
-        undoSnapshot = demo
+        undoHistory.append(demo)
+        redoHistory = []
         switch action {
         case .move, .trashNotes:
             let target = action == .move ? destination : ManagementDemo.trash
@@ -455,11 +441,279 @@ struct NotesManagementView: View {
     }
 
     private func undo() {
-        guard let snapshot = undoSnapshot else { return }
+        guard let previous = undoHistory.popLast() else { return }
+        redoHistory.append(demo)
+        restore(previous, message: "已撤销上一次操作。")
+    }
+
+    private func redo() {
+        guard let next = redoHistory.popLast() else { return }
+        undoHistory.append(demo)
+        restore(next, message: "已重做上一次操作。")
+    }
+
+    private func restore(_ snapshot: ManagementDemo, message: String) {
         demo = snapshot
-        undoSnapshot = nil
         if folder != ManagementDemo.trash && demo.path(to: folder).isEmpty { folder = ManagementDemo.root }
+        if folder != ManagementDemo.trash { browse(folder) }
         selected = []
-        status = "已撤销上一次操作。"
+        status = message
+    }
+}
+
+private struct NotesOutline: NSViewRepresentable {
+    let demo: ManagementDemo
+    let folder: String
+    @Binding var selection: Set<String>
+    let open: (String) -> Void
+    let requestDrop: (Set<String>, String) -> Bool
+    let canDrop: (Set<String>, String) -> Bool
+    let menu: (Set<String>) -> NSMenu?
+    let delete: () -> Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let outline = OutlineView()
+        outline.style = .inset
+        outline.rowHeight = 27
+        outline.indentationPerLevel = 17
+        outline.allowsMultipleSelection = true
+        outline.allowsColumnReordering = false
+        outline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        outline.headerView = NSTableHeaderView()
+        for (id, title, width) in [("name", "名称", 360.0), ("kind", "类别", 90.0), ("count", "内容", 106.0)] {
+            let column = NSTableColumn(identifier: .init(id))
+            column.title = title
+            column.width = width
+            column.minWidth = id == "name" ? 150 : 70
+            outline.addTableColumn(column)
+            if id == "name" { outline.outlineTableColumn = column }
+        }
+
+        let coordinator = context.coordinator
+        outline.dataSource = coordinator
+        outline.delegate = coordinator
+        outline.target = coordinator
+        outline.action = #selector(Coordinator.expandClicked(_:))
+        outline.doubleAction = #selector(Coordinator.openClicked(_:))
+        outline.registerForDraggedTypes([ManagementDrag.pasteboardType])
+        outline.setDraggingSourceOperationMask(.move, forLocal: true)
+        outline.setDraggingSourceOperationMask([], forLocal: false)
+        outline.makeMenu = { [weak coordinator, weak outline] row in
+            guard let coordinator, let outline else { return nil }
+            return coordinator.menu(in: outline, at: row)
+        }
+        outline.openSelection = { [weak coordinator, weak outline] in
+            guard let coordinator, let outline, outline.numberOfSelectedRows == 1 else { return false }
+            return coordinator.openItem(in: outline, at: outline.selectedRow)
+        }
+        outline.deleteSelection = { [weak coordinator] in coordinator?.configuration?.delete() ?? false }
+
+        let scroll = NSScrollView()
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = outline
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let outline = scroll.documentView as? OutlineView else { return }
+        context.coordinator.update(self, in: outline)
+    }
+
+    static func menuItem(_ title: String, action: @escaping () -> Void) -> NSMenuItem {
+        ActionItem(title, action: action)
+    }
+
+    private final class ActionItem: NSMenuItem {
+        private let handler: () -> Void
+
+        init(_ title: String, action: @escaping () -> Void) {
+            handler = action
+            super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+            target = self
+        }
+
+        required init(coder: NSCoder) {
+            handler = {}
+            super.init(coder: coder)
+        }
+
+        @objc private func invoke() { handler() }
+    }
+
+    private final class OutlineView: NSOutlineView {
+        var makeMenu: ((Int) -> NSMenu?)?
+        var openSelection: (() -> Bool)?
+        var deleteSelection: (() -> Bool)?
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            makeMenu?(row(at: convert(event.locationInWindow, from: nil)))
+        }
+
+        override func keyDown(with event: NSEvent) {
+            switch event.charactersIgnoringModifiers {
+            case "\r", "\u{3}":
+                if openSelection?() == true { return }
+            case "\u{7F}", "\u{F728}":
+                if deleteSelection?() == true { return }
+            default:
+                break
+            }
+            super.keyDown(with: event)
+        }
+    }
+
+    final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+        fileprivate var configuration: NotesOutline?
+        private var keys: [String: NSString] = [:]
+        private var items: [String: ManagementItem] = [:]
+        private var children: [String: [ManagementItem]] = [:]
+        private var updating = false
+
+        fileprivate func update(_ configuration: NotesOutline, in outline: NSOutlineView) {
+            let previous = self.configuration
+            self.configuration = configuration
+            updating = true
+            defer { updating = false }
+
+            if previous?.demo != configuration.demo || previous?.folder != configuration.folder {
+                let navigated = previous?.folder != configuration.folder
+                let expanded = navigated ? [] : Set(keys.compactMap { outline.isItemExpanded($0.value) ? $0.key : nil })
+                let tree = configuration.demo.contents(of: configuration.folder)
+                keys = tree.reduce(into: [:]) { result, item in
+                    result[item.id] = keys[item.id] ?? (item.id as NSString)
+                }
+                items = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0) })
+                children = Dictionary(grouping: tree, by: \.parent)
+                outline.reloadData()
+                for item in tree where expanded.contains(item.id) {
+                    if let key = keys[item.id] { outline.expandItem(key) }
+                }
+                if navigated && outline.numberOfRows > 0 { outline.scrollRowToVisible(0) }
+            }
+
+            let rows = IndexSet(configuration.selection.compactMap { id in
+                guard let key = keys[id] else { return nil }
+                let row = outline.row(forItem: key)
+                return row >= 0 ? row : nil
+            })
+            if rows != outline.selectedRowIndexes { outline.selectRowIndexes(rows, byExtendingSelection: false) }
+        }
+
+        private func children(of item: Any?) -> [ManagementItem] {
+            let id = (item as? String) ?? configuration?.folder ?? ""
+            return children[id] ?? []
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+            children(of: item).count
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+            let child = children(of: item)[index]
+            return keys[child.id] ?? (child.id as NSString)
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+            !children(of: item).isEmpty
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+            guard let id = item as? String, let item = items[id] else { return nil }
+            switch tableColumn?.identifier.rawValue {
+            case "name":
+                let symbol = item.kind == .folder ? "folder" : "doc.text"
+                let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
+                let label = NSTextField(labelWithString: item.name)
+                label.lineBreakMode = .byTruncatingTail
+                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                let line = NSStackView(views: [icon, label])
+                line.orientation = .horizontal
+                line.alignment = .centerY
+                line.spacing = 7
+                icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
+                return line
+            case "kind":
+                return NSTextField(labelWithString: item.kind == .folder ? "文件夹" : "笔记")
+            case "count":
+                guard item.kind == .folder else { return nil }
+                let count = configuration?.demo.contents(of: id).filter { $0.kind == .note }.count ?? 0
+                return NSTextField(labelWithString: "\(count) 条笔记")
+            default:
+                return nil
+            }
+        }
+
+        func outlineViewSelectionDidChange(_ notification: Notification) {
+            guard !updating, let outline = notification.object as? NSOutlineView else { return }
+            configuration?.selection = selection(in: outline)
+        }
+
+        private func selection(in outline: NSOutlineView) -> Set<String> {
+            Set(outline.selectedRowIndexes.compactMap { outline.item(atRow: $0) as? String })
+        }
+
+        @objc func expandClicked(_ outline: NSOutlineView) {
+            let modifiers = outline.window?.currentEvent?.modifierFlags ?? []
+            guard modifiers.intersection([.command, .shift]).isEmpty, outline.clickedRow >= 0,
+                  let item = outline.item(atRow: outline.clickedRow), outline.isExpandable(item),
+                  !outline.isItemExpanded(item) else { return }
+            outline.expandItem(item)
+        }
+
+        @objc func openClicked(_ outline: NSOutlineView) {
+            _ = openItem(in: outline, at: outline.clickedRow)
+        }
+
+        fileprivate func openItem(in outline: NSOutlineView, at row: Int) -> Bool {
+            guard row >= 0, let id = outline.item(atRow: row) as? String, items[id]?.kind == .folder else { return false }
+            configuration?.open(id)
+            return true
+        }
+
+        fileprivate func menu(in outline: NSOutlineView, at row: Int) -> NSMenu? {
+            guard row >= 0, let id = outline.item(atRow: row) as? String else { return nil }
+            let selected = selection(in: outline)
+            return configuration?.menu(selected.contains(id) ? selected : [id])
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
+            guard configuration?.folder != ManagementDemo.trash, let id = item as? String,
+                  let data = try? JSONEncoder().encode(ManagementDrag(ids: [id])) else { return nil }
+            let entry = NSPasteboardItem()
+            entry.setData(data, forType: ManagementDrag.pasteboardType)
+            return entry
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo,
+                         proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
+            guard let configuration, let id = dropFolder(item) ?? (item == nil ? configuration.folder : nil),
+                  configuration.canDrop(draggedIDs(info), id) else { return [] }
+            outlineView.setDropItem(item, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            return .move
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo,
+                         item: Any?, childIndex index: Int) -> Bool {
+            guard let configuration, let id = dropFolder(item) ?? (item == nil ? configuration.folder : nil) else { return false }
+            return configuration.requestDrop(draggedIDs(info), id)
+        }
+
+        private func dropFolder(_ item: Any?) -> String? {
+            guard let id = item as? String, items[id]?.kind == .folder else { return nil }
+            return id
+        }
+
+        private func draggedIDs(_ info: NSDraggingInfo) -> Set<String> {
+            let payloads = (info.draggingPasteboard.pasteboardItems ?? []).compactMap { item in
+                item.data(forType: ManagementDrag.pasteboardType).flatMap {
+                    try? JSONDecoder().decode(ManagementDrag.self, from: $0)
+                }
+            }
+            return Set(payloads.flatMap(\.ids))
+        }
     }
 }
