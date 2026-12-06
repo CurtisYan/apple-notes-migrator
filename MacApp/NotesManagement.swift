@@ -20,11 +20,12 @@ private struct ManagementItem: Identifiable {
 private struct ManagementDemo {
     static let root = "root"
     static let trash = "trash"
+    static let rootFolder = ManagementItem(id: root, parent: "", name: "备忘录", kind: .folder)
 
     var items = [
         ManagementItem(id: "import", parent: root, name: "Flomo 导出", kind: .folder),
-        ManagementItem(id: "archive", parent: root, name: "归档", kind: .folder),
-        ManagementItem(id: "empty", parent: root, name: "待清理", kind: .folder),
+        ManagementItem(id: "projects", parent: root, name: "项目资料", kind: .folder),
+        ManagementItem(id: "empty", parent: root, name: "旧资料", kind: .folder),
         ManagementItem(id: "work", parent: "import", name: "工作", kind: .folder),
         ManagementItem(id: "personal", parent: "import", name: "生活", kind: .folder),
         ManagementItem(id: "interview", parent: "work", name: "面试", kind: .folder),
@@ -68,7 +69,7 @@ struct NotesManagementView: View {
     var onHome: () -> Void
     @State private var demo = ManagementDemo()
     @State private var folder = ManagementDemo.root
-    @State private var expanded: Set<String> = ["import"]
+    @State private var expanded: Set<String> = []
     @State private var selected: Set<String> = []
     @State private var operation: ManagementOperation?
     @State private var destination = ""
@@ -87,8 +88,7 @@ struct NotesManagementView: View {
         let selectedFolders = rows.filter { ids.contains($0.id) && $0.kind == .folder }
         let descendants = selectedFolders.flatMap { demo.contents(of: $0.id).map(\.id) }
         let unavailable = Set(descendants).union(selectedFolders.map(\.id)).union([folder])
-        let root = ManagementItem(id: ManagementDemo.root, parent: "", name: "备忘录", kind: .folder)
-        return ([root] + demo.contents(of: ManagementDemo.root).filter { $0.kind == .folder })
+        return ([ManagementDemo.rootFolder] + demo.contents(of: ManagementDemo.root).filter { $0.kind == .folder })
             .filter { !unavailable.contains($0.id) }
     }
 
@@ -123,12 +123,10 @@ struct NotesManagementView: View {
             Divider().padding(.horizontal, 16)
             ScrollView {
                 VStack(spacing: 3) {
-                    sidebarLink("备忘录", icon: "tray", id: ManagementDemo.root)
-                    ForEach(demo.children(of: ManagementDemo.root).filter { $0.kind == .folder }) {
-                        folderTree($0, depth: 0)
-                    }
-                    Divider().padding(.vertical, 9)
+                    folderTree(ManagementDemo.rootFolder, depth: 0)
+                    Divider().padding(.vertical, 7)
                     sidebarLink("最近删除", icon: "trash", id: ManagementDemo.trash)
+                        .padding(.leading, 18)
                 }
                 .padding(.horizontal, 12)
             }
@@ -152,7 +150,7 @@ struct NotesManagementView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(expanded.contains(item.id) ? "折叠 \(item.name)" : "展开 \(item.name)")
                 }
-                sidebarLink(item.name, icon: "folder", id: item.id)
+                sidebarLink(item.name, icon: item.id == ManagementDemo.root ? "tray" : "folder", id: item.id)
             }
             .padding(.leading, CGFloat(depth) * 12)
             if expanded.contains(item.id) {
@@ -225,6 +223,7 @@ struct NotesManagementView: View {
             }
             .width(min: 85, ideal: 110)
         }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: String.self) { ids in
             if !ids.isEmpty {
                 if openableFolder(ids) != nil {
@@ -392,6 +391,8 @@ struct NotesManagementView: View {
         switch action {
         case .move:
             let notes = chosen.count - folders.count
+            if folders.isEmpty { return "移动 \(notes) 条笔记。" }
+            if notes == 0 { return "移动 \(folders.count) 个文件夹，并保留其中的子文件夹和笔记。" }
             return "移动 \(folders.count) 个文件夹和 \(notes) 条笔记。所选文件夹中的子文件夹和笔记会一起移动。"
         case .consolidate:
             let noteCount = subtree.filter { $0.kind == .note }.count
@@ -405,6 +406,11 @@ struct NotesManagementView: View {
     }
 
     private func browse(_ id: String) {
+        if id != ManagementDemo.trash {
+            expanded.insert(ManagementDemo.root)
+            expanded.formUnion(demo.path(to: id).map(\.id))
+        }
+        guard id != folder else { return }
         folder = id
         selected = []
     }
