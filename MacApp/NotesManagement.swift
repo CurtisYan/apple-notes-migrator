@@ -1,4 +1,13 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct ManagementDrag: Codable, Transferable {
+    let ids: Set<String>
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .init(exportedAs: "com.flomo-note-import.management-selection"))
+    }
+}
 
 private struct ManagementItem: Identifiable {
     enum Kind { case folder, note }
@@ -65,14 +74,19 @@ struct NotesManagementView: View {
     @State private var destination = ""
     @State private var status = ""
     @State private var undoSnapshot: ManagementDemo?
+    @State private var dropTarget: String?
 
     private var rows: [ManagementItem] { demo.children(of: folder) }
     private var chosen: [ManagementItem] { rows.filter { selected.contains($0.id) } }
     private var folders: [ManagementItem] { chosen.filter { $0.kind == .folder } }
     private var subtree: [ManagementItem] { folders.flatMap { demo.contents(of: $0.id) } }
     private var path: [ManagementItem] { demo.path(to: folder) }
-    private var possibleDestinations: [ManagementItem] {
-        let unavailable = Set((folders + subtree).map(\.id)).union([folder])
+    private var possibleDestinations: [ManagementItem] { destinations(for: selected) }
+
+    private func destinations(for ids: Set<String>) -> [ManagementItem] {
+        let selectedFolders = rows.filter { ids.contains($0.id) && $0.kind == .folder }
+        let descendants = selectedFolders.flatMap { demo.contents(of: $0.id).map(\.id) }
+        let unavailable = Set(descendants).union(selectedFolders.map(\.id)).union([folder])
         let root = ManagementItem(id: ManagementDemo.root, parent: "", name: "备忘录", kind: .folder)
         return ([root] + demo.contents(of: ManagementDemo.root).filter { $0.kind == .folder })
             .filter { !unavailable.contains($0.id) }
@@ -89,13 +103,7 @@ struct NotesManagementView: View {
                                            systemImage: folder == ManagementDemo.trash ? "trash" : "folder")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    tableHeader
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(rows) { row($0) }
-                        }
-                        .padding(.horizontal, 24)
-                    }
+                    table
                 }
                 footer
             }
@@ -154,17 +162,19 @@ struct NotesManagementView: View {
     }
 
     private func sidebarLink(_ title: String, icon: String, id: String) -> some View {
-        Button { browse(id) } label: {
-            Label(title, systemImage: icon)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 9).padding(.vertical, 7)
-                .background(folder == id ? Ink.green.opacity(0.14) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
+        dropDestination(id) {
+            Button { browse(id) } label: {
+                Label(title, systemImage: icon)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 9).padding(.vertical, 7)
+                    .background(folder == id ? Ink.green.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(folder == id ? .isSelected : [])
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(folder == id ? .isSelected : [])
     }
 
     private var header: some View {
@@ -198,58 +208,122 @@ struct NotesManagementView: View {
             .lineLimit(1)
     }
 
-    private var tableHeader: some View {
-        HStack(spacing: 12) {
-            Toggle(isOn: Binding(get: { selected.count == rows.count }, set: { enabled in
-                selected = enabled ? Set(rows.map(\.id)) : []
-            })) { Text("全选") }
-                .toggleStyle(.checkbox).labelsHidden()
-                .disabled(folder == ManagementDemo.trash)
-            Text("名称")
-            Spacer()
-            Text("内容").frame(width: 106, alignment: .trailing)
-        }
-        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-        .padding(.horizontal, 36).padding(.vertical, 9)
-        .background(Ink.sidebar.opacity(0.55))
-    }
-
-    private func row(_ item: ManagementItem) -> some View {
-        let isFolder = item.kind == .folder
-        let isChecked = selected.contains(item.id)
-        return HStack(spacing: 12) {
-            Toggle(isOn: Binding(get: { isChecked }, set: { enabled in
-                if enabled { selected.insert(item.id) } else { selected.remove(item.id) }
-            })) { Text("选择 \(item.name)") }
-                .toggleStyle(.checkbox).labelsHidden()
-                .disabled(folder == ManagementDemo.trash)
-            Image(systemName: isFolder ? "folder" : "doc.text")
-                .font(.system(size: 17)).foregroundStyle(Ink.green).frame(width: 22)
-            if isFolder {
-                Button(item.name) { browse(item.id) }
-                    .buttonStyle(.plain).fontWeight(.medium)
-                    .accessibilityHint("打开文件夹")
-            } else {
-                Text(item.name)
+    private var table: some View {
+        Table(rows, selection: $selected) {
+            TableColumn("名称") { item in
+                nameCell(item)
             }
-            Spacer()
-            if isFolder {
-                Text("\(demo.contents(of: item.id).filter { $0.kind == .note }.count) 条笔记")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button { browse(item.id) } label: {
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Ink.green)
+            TableColumn("类别") { item in
+                Text(item.kind == .folder ? "文件夹" : "笔记")
+            }
+            .width(min: 72, ideal: 92)
+            TableColumn("内容") { item in
+                if item.kind == .folder {
+                    Text("\(demo.contents(of: item.id).filter { $0.kind == .note }.count) 条笔记")
+                        .monospacedDigit()
                 }
-                .buttonStyle(.plain).accessibilityLabel("打开 \(item.name)")
-            } else {
-                Text("笔记").font(.caption).foregroundStyle(.secondary)
             }
+            .width(min: 85, ideal: 110)
         }
-        .padding(.horizontal, 12).frame(minHeight: 45)
-        .background(isChecked ? Ink.green.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if !ids.isEmpty {
+                if openableFolder(ids) != nil {
+                    Button("打开") { open(ids) }
+                    Divider()
+                }
+                if folder != ManagementDemo.trash {
+                    Button("移动…") { prepare(.move, ids: ids) }
+                        .disabled(destinations(for: ids).isEmpty)
+                    deleteActions(for: ids)
+                }
+            }
+        } primaryAction: { ids in
+            open(ids)
+        }
+        .onKeyPress(.return) {
+            guard openableFolder(selected) != nil else { return .ignored }
+            open(selected)
+            return .handled
+        }
+        .onKeyPress(.delete) {
+            guard folder != ManagementDemo.trash, !selected.isEmpty else { return .ignored }
+            if canDelete(.trashNotes, ids: selected) { prepare(.trashNotes) }
+            else if canDelete(.emptyFolders, ids: selected) { prepare(.emptyFolders) }
+            else { return .ignored }
+            return .handled
+        }
     }
 
-    private var hasOnlyFolders: Bool { !chosen.isEmpty && chosen.count == folders.count }
+    @ViewBuilder private func nameCell(_ item: ManagementItem) -> some View {
+        let label = Label(item.name, systemImage: item.kind == .folder ? "folder" : "doc.text")
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        if folder == ManagementDemo.trash {
+            label
+        } else if item.kind == .folder {
+            dropDestination(item.id) {
+                label.draggable(drag(for: item))
+            }
+        } else {
+            label.draggable(drag(for: item))
+        }
+    }
+
+    private func drag(for item: ManagementItem) -> ManagementDrag {
+        ManagementDrag(ids: selected.contains(item.id) ? selected : [item.id])
+    }
+
+    @ViewBuilder private func dropDestination<Content: View>(_ id: String, @ViewBuilder content: () -> Content) -> some View {
+        if id == ManagementDemo.trash || folder == ManagementDemo.trash {
+            content()
+        } else {
+            content()
+                .background(dropTarget == id ? Ink.green.opacity(0.18) : .clear,
+                            in: RoundedRectangle(cornerRadius: 7))
+                .dropDestination(for: ManagementDrag.self) { payload, _ in
+                    let ids = payload.first?.ids ?? []
+                    guard !ids.isEmpty, ids.isSubset(of: Set(rows.map(\.id))),
+                          destinations(for: ids).contains(where: { $0.id == id }) else { return false }
+                    prepare(.move, ids: ids, destination: id)
+                    return true
+                } isTargeted: { active in
+                    if active { dropTarget = id }
+                    else if dropTarget == id { dropTarget = nil }
+                }
+        }
+    }
+
+    private func openableFolder(_ ids: Set<String>) -> ManagementItem? {
+        guard ids.count == 1 else { return nil }
+        return rows.first { ids.contains($0.id) && $0.kind == .folder }
+    }
+
+    private func open(_ ids: Set<String>) {
+        if let item = openableFolder(ids) { browse(item.id) }
+    }
+
+    @ViewBuilder private func deleteActions(for ids: Set<String>) -> some View {
+        ForEach([ManagementOperation.emptyFolders, .consolidate, .trashNotes]) { action in
+            Button(action.rawValue, role: .destructive) { prepare(action, ids: ids) }
+                .disabled(!canDelete(action, ids: ids))
+        }
+    }
+
+    private func canDelete(_ action: ManagementOperation, ids: Set<String>) -> Bool {
+        let items = rows.filter { ids.contains($0.id) }
+        guard !items.isEmpty else { return false }
+        switch action {
+        case .emptyFolders:
+            return items.allSatisfy { $0.kind == .folder && demo.children(of: $0.id).isEmpty }
+        case .consolidate:
+            return items.allSatisfy { $0.kind == .folder } && !destinations(for: ids).isEmpty
+        case .trashNotes:
+            return items.allSatisfy { $0.kind == .note }
+        case .move:
+            return false
+        }
+    }
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -265,18 +339,13 @@ struct NotesManagementView: View {
                 Text(selected.isEmpty ? "\(rows.count) 项" : "已选 \(selected.count) 项")
                     .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                 Spacer()
-                Menu("删除") {
-                    Button(ManagementOperation.emptyFolders.rawValue, role: .destructive) { prepare(.emptyFolders) }
-                        .disabled(!hasOnlyFolders || !subtree.isEmpty)
-                    Button(ManagementOperation.consolidate.rawValue, role: .destructive) { prepare(.consolidate) }
-                        .disabled(!hasOnlyFolders || possibleDestinations.isEmpty)
-                    Button(ManagementOperation.trashNotes.rawValue, role: .destructive) { prepare(.trashNotes) }
-                        .disabled(chosen.isEmpty || !folders.isEmpty)
+                if folder != ManagementDemo.trash {
+                    Menu("删除") { deleteActions(for: selected) }
+                        .fixedSize().disabled(chosen.isEmpty)
+                    Button("移动…") { prepare(.move) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(chosen.isEmpty || possibleDestinations.isEmpty)
                 }
-                .fixedSize().disabled(chosen.isEmpty)
-                Button("移动…") { prepare(.move) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(chosen.isEmpty || possibleDestinations.isEmpty)
             }
         }
         .padding(.horizontal, 24).padding(.vertical, 14)
@@ -340,8 +409,15 @@ struct NotesManagementView: View {
         selected = []
     }
 
-    private func prepare(_ action: ManagementOperation) {
-        destination = possibleDestinations.first?.id ?? ""
+    private func prepare(_ action: ManagementOperation, ids: Set<String>? = nil, destination preferred: String? = nil) {
+        let items = ids ?? selected
+        guard folder != ManagementDemo.trash,
+              !items.isEmpty, items.isSubset(of: Set(rows.map(\.id))) else { return }
+        if action.destructive && !canDelete(action, ids: items) { return }
+        let targets = destinations(for: items)
+        if action.needsDestination && targets.isEmpty { return }
+        selected = items
+        destination = preferred ?? targets.first?.id ?? ""
         operation = action
     }
 
