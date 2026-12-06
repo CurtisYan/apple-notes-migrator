@@ -475,7 +475,7 @@ private struct NotesOutline: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let outline = OutlineView()
-        outline.style = .inset
+        outline.style = .fullWidth
         outline.rowHeight = 27
         outline.indentationPerLevel = 17
         outline.allowsMultipleSelection = true
@@ -566,6 +566,38 @@ private struct NotesOutline: NSViewRepresentable {
         }
     }
 
+    private final class CenteredCell: NSTableCellView {
+        init(title: String, symbol: String? = nil) {
+            super.init(frame: .zero)
+            let label = NSTextField(labelWithString: title)
+            label.lineBreakMode = .byTruncatingTail
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+            textField = label
+            NSLayoutConstraint.activate([
+                label.centerYAnchor.constraint(equalTo: centerYAnchor),
+                label.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+
+            if let symbol, let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+                let icon = NSImageView(image: image)
+                icon.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(icon)
+                imageView = icon
+                NSLayoutConstraint.activate([
+                    icon.leadingAnchor.constraint(equalTo: leadingAnchor),
+                    icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    icon.widthAnchor.constraint(equalToConstant: 16),
+                    label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7)
+                ])
+            } else {
+                label.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
+            }
+        }
+
+        required init?(coder: NSCoder) { nil }
+    }
+
     final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         fileprivate var configuration: NotesOutline?
         private var keys: [String: NSString] = [:]
@@ -625,23 +657,13 @@ private struct NotesOutline: NSViewRepresentable {
             guard let id = item as? String, let item = items[id] else { return nil }
             switch tableColumn?.identifier.rawValue {
             case "name":
-                let symbol = item.kind == .folder ? "folder" : "doc.text"
-                let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-                let label = NSTextField(labelWithString: item.name)
-                label.lineBreakMode = .byTruncatingTail
-                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                let line = NSStackView(views: [icon, label])
-                line.orientation = .horizontal
-                line.alignment = .centerY
-                line.spacing = 7
-                icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
-                return line
+                return CenteredCell(title: item.name, symbol: item.kind == .folder ? "folder" : "doc.text")
             case "kind":
-                return NSTextField(labelWithString: item.kind == .folder ? "文件夹" : "笔记")
+                return CenteredCell(title: item.kind == .folder ? "文件夹" : "笔记")
             case "count":
                 guard item.kind == .folder else { return nil }
                 let count = configuration?.demo.contents(of: id).filter { $0.kind == .note }.count ?? 0
-                return NSTextField(labelWithString: "\(count) 条笔记")
+                return CenteredCell(title: "\(count) 条笔记")
             default:
                 return nil
             }
