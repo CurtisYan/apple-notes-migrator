@@ -24,7 +24,7 @@
 
 ## Mac 应用
 
-支持 macOS 14 Sonoma 及以上版本，兼容 Apple 芯片和 Intel Mac。
+[下载 Mac 应用](https://github.com/CurtisYan/apple-notes-migrator/releases/latest)。支持 macOS 14 Sonoma 及以上版本，兼容 Apple 芯片和 Intel Mac。
 
 - 导入备份里的笔记和附件，目前支持 flomo 的 ZIP、文件夹与 HTML。
 - 预览正文和附件，单条或批量修改标题。

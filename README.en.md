@@ -24,7 +24,7 @@ The platform guide lists supported export formats, Python requirements, commands
 
 ## Mac app
 
-Supports macOS 14 Sonoma and later on Apple silicon and Intel Macs.
+[Download the Mac app](https://github.com/CurtisYan/apple-notes-migrator/releases/latest). Supports macOS 14 Sonoma and later on Apple silicon and Intel Macs.
 
 - Import notes and attachments from flomo ZIP files, folders, or HTML exports.
 - Preview note content and attachments, and rename notes individually or in bulk.
