@@ -30,7 +30,7 @@ The platform guide lists supported export formats, Python requirements, commands
 - Preview note content and attachments, and rename notes individually or in bulk.
 - Filter notes by tag and organize them into folders based on tag hierarchy.
 - Import in batches, track completed notes, and create copies after confirmation.
-- Browse local Apple Notes accounts, folders, and notes. Move items within an account, with undo and redo.
+- **Apple Notes file operations.** Browse folders, open notes, and move notes and subfolders in bulk within an account. Moves support drag and drop, undo, and redo.
 - Optionally generate titles with OpenAI-compatible or Anthropic Messages endpoints. Generate titles in batches and compare recommendations or all suggestions in a separate window. Apply titles individually or in bulk.
 
 ## Data privacy
