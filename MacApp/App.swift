@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import ImageIO
 
-private enum Ink {
+enum Ink {
     static let canvas = Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         ? NSColor(calibratedRed: 0.09, green: 0.12, blue: 0.11, alpha: 1)
         : NSColor(calibratedRed: 0.976, green: 0.971, blue: 0.95, alpha: 1) })
@@ -356,10 +356,13 @@ struct DeskView: View {
     @State private var confirmAI = false
     @State private var choosingPath = false
     @State private var renamingBatch = false
+    @State private var managingNotes = false
 
     var body: some View {
         Group {
-            if let platform = desk.platform {
+            if managingNotes {
+                NotesManagementView { managingNotes = false }
+            } else if let platform = desk.platform {
                 HStack(spacing: 0) {
                     sidebar.frame(width: 228)
                     Rectangle().fill(Ink.line).frame(width: 1)
@@ -375,7 +378,8 @@ struct DeskView: View {
                 platformPicker
             }
         }
-        .frame(minWidth: desk.platform == nil ? 570 : 850, minHeight: desk.platform == nil ? 465 : 600)
+        .frame(minWidth: managingNotes || desk.platform != nil ? 850 : 570,
+               minHeight: managingNotes || desk.platform != nil ? 600 : 465)
         .background(Ink.canvas)
         .tint(Ink.green)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.zip, .folder, .html]) { result in
@@ -385,7 +389,7 @@ struct DeskView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard urls.count == 1, let first = urls.first, first.isFileURL, !desk.working,
+            guard !managingNotes, urls.count == 1, let first = urls.first, first.isFileURL, !desk.working,
                   desk.platform != nil || SourcePlatform.allCases.count == 1 else { return false }
             desk.load(first)
             return true
@@ -557,37 +561,49 @@ struct DeskView: View {
                 Image(nsImage: AppName.icon)
                     .resizable().scaledToFit().frame(width: 76, height: 76)
                     .accessibilityHidden(true)
-                Text("选择来源平台")
+                Text(AppName.display)
                     .font(.system(size: 28, weight: .semibold, design: .serif))
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 312), spacing: 14)], alignment: .leading, spacing: 14) {
-                    ForEach(SourcePlatform.allCases) { platform in
-                        Button { desk.selectPlatform(platform) } label: {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    Image(systemName: "note.text")
-                                        .font(.system(size: 23, weight: .medium)).foregroundStyle(Ink.green)
-                                        .frame(width: 48, height: 48)
-                                        .background(Ink.sidebar, in: RoundedRectangle(cornerRadius: 12))
-                                    Spacer()
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.green)
-                                }
-                                Spacer(minLength: 12)
-                                Text(platform.name).font(.system(size: 21, weight: .semibold))
-                                Text(platform.summary).font(.system(size: 12)).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 14)], spacing: 14) {
+                        ForEach(SourcePlatform.allCases) { platform in
+                            homeCard(platform.name, detail: platform.summary, icon: "note.text") {
+                                desk.selectPlatform(platform)
                             }
-                            .padding(17).frame(height: 154)
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 15))
-                            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Ink.green.opacity(0.27)) }
-                            .contentShape(RoundedRectangle(cornerRadius: 15))
-                        }.buttonStyle(.plain).accessibilityHint("继续选择备份")
+                            .accessibilityHint("继续选择备份")
+                        }
                     }
+                    homeCard("管理备忘录", detail: "批量移动与清理 · 操作演示", icon: "folder.badge.gearshape") {
+                        managingNotes = true
+                    }
+                    .frame(width: 244)
                 }
-                .frame(maxWidth: SourcePlatform.allCases.count == 1 ? 310 : 650)
+                .frame(maxWidth: SourcePlatform.allCases.count == 1 ? 510 : 760)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 28).padding(.top, 88).padding(.bottom, 32)
         }
+    }
+
+    private func homeCard(_ title: String, detail: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: icon).font(.system(size: 23, weight: .medium)).foregroundStyle(Ink.green)
+                        .frame(width: 48, height: 48)
+                        .background(Ink.sidebar, in: RoundedRectangle(cornerRadius: 12))
+                    Spacer()
+                    Image(systemName: "arrow.up.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.green)
+                }
+                Spacer(minLength: 10)
+                Text(title).font(.system(size: 21, weight: .semibold))
+                Text(detail).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            .padding(17).frame(height: 154)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 15))
+            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Ink.green.opacity(0.27)) }
+            .contentShape(RoundedRectangle(cornerRadius: 15))
+        }
+        .buttonStyle(.plain)
     }
 
     private func empty(for platform: SourcePlatform) -> some View {
