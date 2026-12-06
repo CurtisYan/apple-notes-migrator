@@ -572,7 +572,7 @@ struct DeskView: View {
                             .accessibilityHint("继续选择备份")
                         }
                     }
-                    homeCard("管理备忘录", detail: "批量移动与清理 · 操作演示", icon: "folder.badge.gearshape") {
+                    homeCard("管理备忘录", detail: "浏览与整理本机笔记", icon: "folder.badge.gearshape") {
                         managingNotes = true
                     }
                     .frame(width: 244)

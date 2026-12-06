@@ -12,101 +12,43 @@ private struct ManagementDrag: Codable, Transferable {
     }
 }
 
-private struct ManagementItem: Identifiable, Equatable {
-    enum Kind { case folder, note }
-    var id: String
-    var parent: String
-    var name: String
-    var kind: Kind
-}
-
-private struct ManagementDemo: Equatable {
-    static let root = "root"
-    static let trash = "trash"
-    static let rootFolder = ManagementItem(id: root, parent: "", name: "备忘录", kind: .folder)
-
-    var items = [
-        ManagementItem(id: "import", parent: root, name: "Flomo 导出", kind: .folder),
-        ManagementItem(id: "projects", parent: root, name: "项目资料", kind: .folder),
-        ManagementItem(id: "empty", parent: root, name: "旧资料", kind: .folder),
-        ManagementItem(id: "work", parent: "import", name: "工作", kind: .folder),
-        ManagementItem(id: "personal", parent: "import", name: "生活", kind: .folder),
-        ManagementItem(id: "interview", parent: "work", name: "面试", kind: .folder),
-        ManagementItem(id: "meeting", parent: "work", name: "下周会议准备", kind: .note),
-        ManagementItem(id: "ideas", parent: "work", name: "项目想法", kind: .note),
-        ManagementItem(id: "questions", parent: "interview", name: "面试准备清单", kind: .note),
-        ManagementItem(id: "hiking", parent: "personal", name: "周末徒步清单", kind: .note),
-        ManagementItem(id: "reading", parent: "personal", name: "本月阅读计划", kind: .note)
-    ]
-
-    func children(of folder: String) -> [ManagementItem] {
-        items.filter { $0.parent == folder }.sorted {
-            if $0.kind != $1.kind { return $0.kind == .folder }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
-    }
-
-    func contents(of folder: String) -> [ManagementItem] {
-        children(of: folder).flatMap { item in
-            item.kind == .folder ? [item] + contents(of: item.id) : [item]
-        }
-    }
-
-    func path(to folder: String) -> [ManagementItem] {
-        guard let item = items.first(where: { $0.id == folder }) else { return [] }
-        return path(to: item.parent) + [item]
-    }
-}
-
-private enum ManagementOperation: String, Identifiable {
-    case move = "移到文件夹"
-    case consolidate = "移走笔记并删除文件夹"
-    case emptyFolders = "删除空文件夹"
-    case trashNotes = "移到最近删除"
-    static let deletions: [Self] = [.emptyFolders, .consolidate, .trashNotes]
-    var id: Self { self }
-    var needsDestination: Bool { self == .move || self == .consolidate }
-    var destructive: Bool { self != .move }
-}
-
 struct NotesManagementView: View {
     var onHome: () -> Void
-    @State private var demo = ManagementDemo()
-    @State private var folder = ManagementDemo.root
+    @State private var snapshot = NotesLibrarySnapshot()
+    @State private var library = NotesLibrary()
+    @State private var busy = true
+    @State private var loaded = false
+    @State private var needsRefresh = false
+    @State private var failed = false
+    @State private var folder = NotesLibrarySnapshot.root
     @State private var expanded: Set<String> = []
     @State private var selected: Set<String> = []
-    @State private var operation: ManagementOperation?
+    @State private var confirmingMove = false
     @State private var destination = ""
     @State private var status = ""
-    @State private var undoHistory: [ManagementDemo] = []
-    @State private var redoHistory: [ManagementDemo] = []
+    @State private var undoHistory: [[NotesLibraryMove]] = []
+    @State private var redoHistory: [[NotesLibraryMove]] = []
     @State private var dropTarget: String?
 
-    private var rows: [ManagementItem] { demo.children(of: folder) }
-    private var visibleTree: [ManagementItem] { demo.contents(of: folder) }
+    private var rows: [ManagementItem] { snapshot.children(of: folder) }
+    private var visibleTree: [ManagementItem] { snapshot.contents(of: folder) }
     private var chosen: [ManagementItem] { topLevelSelection(selected) }
     private var folders: [ManagementItem] { chosen.filter { $0.kind == .folder } }
-    private var subtree: [ManagementItem] { folders.flatMap { demo.contents(of: $0.id) } }
-    private var path: [ManagementItem] { demo.path(to: folder) }
-    private var possibleDestinations: [ManagementItem] {
-        destinations(for: selected, action: operation ?? .move)
-    }
+    private var path: [ManagementItem] { snapshot.path(to: folder) }
+    private var possibleDestinations: [ManagementItem] { destinations(for: selected) }
 
     private func topLevelSelection(_ ids: Set<String>) -> [ManagementItem] {
         visibleTree.filter { item in
-            ids.contains(item.id) && !demo.path(to: item.parent).contains { ids.contains($0.id) }
+            ids.contains(item.id) && !snapshot.path(to: item.parent).contains { ids.contains($0.id) }
         }
     }
 
-    private func destinations(for ids: Set<String>, action: ManagementOperation = .move) -> [ManagementItem] {
+    private func destinations(for ids: Set<String>) -> [ManagementItem] {
         let items = topLevelSelection(ids)
         guard !items.isEmpty else { return [] }
-        let selectedFolders = items.filter { $0.kind == .folder }
-        let unavailable = Set(selectedFolders.flatMap { [$0.id] + demo.contents(of: $0.id).map(\.id) })
-        return ([ManagementDemo.rootFolder] + demo.contents(of: ManagementDemo.root).filter { $0.kind == .folder })
-            .filter { target in
-                !unavailable.contains(target.id) && (action == .consolidate || items.contains { $0.parent != target.id })
-            }
+        return snapshot.contents(of: NotesLibrarySnapshot.root).filter { target in
+            items.contains { $0.parent != target.id } && items.allSatisfy { snapshot.canMove($0, into: target) }
+        }
     }
 
     var body: some View {
@@ -115,9 +57,15 @@ struct NotesManagementView: View {
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 header
-                if rows.isEmpty {
-                    ContentUnavailableView(folder == ManagementDemo.trash ? "没有已删除的演示笔记" : "此文件夹为空",
-                                           systemImage: folder == ManagementDemo.trash ? "trash" : "folder")
+                if busy && !loaded {
+                    ProgressView("正在读取备忘录…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !loaded {
+                    ContentUnavailableView("无法读取备忘录", systemImage: "exclamationmark.circle")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if rows.isEmpty {
+                    ContentUnavailableView(folder == NotesLibrarySnapshot.root ? "没有可用的备忘录账户" : "此文件夹为空",
+                                           systemImage: "folder")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     table
@@ -125,9 +73,8 @@ struct NotesManagementView: View {
                 footer
             }
         }
-        .sheet(item: $operation) { operation in
-            operationSheet(operation)
-        }
+        .task { await reload() }
+        .sheet(isPresented: $confirmingMove) { moveSheet }
     }
 
     private var sidebar: some View {
@@ -136,14 +83,12 @@ struct NotesManagementView: View {
                 Label("返回首页", systemImage: "chevron.left")
             }
             .buttonStyle(.plain).foregroundStyle(Ink.green)
+            .disabled(busy && loaded)
             .padding(.horizontal, 19).padding(.top, 24)
             Divider().padding(.horizontal, 16)
             ScrollView {
                 VStack(spacing: 3) {
-                    folderTree(ManagementDemo.rootFolder, depth: 0)
-                    Divider().padding(.vertical, 7)
-                    sidebarLink("最近删除", icon: "trash", id: ManagementDemo.trash)
-                        .padding(.leading, 18)
+                    folderTree(NotesLibrarySnapshot.rootFolder, depth: 0)
                 }
                 .padding(.horizontal, 12)
             }
@@ -152,7 +97,7 @@ struct NotesManagementView: View {
     }
 
     private func folderTree(_ item: ManagementItem, depth: Int) -> some View {
-        let children = demo.children(of: item.id).filter { $0.kind == .folder }
+        let children = snapshot.children(of: item.id).filter(\.isContainer)
         return AnyView(VStack(spacing: 3) {
             HStack(spacing: 3) {
                 if children.isEmpty {
@@ -167,7 +112,7 @@ struct NotesManagementView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(expanded.contains(item.id) ? "折叠 \(item.name)" : "展开 \(item.name)")
                 }
-                sidebarLink(item.name, icon: item.id == ManagementDemo.root ? "tray" : "folder", id: item.id)
+                sidebarLink(item.name, icon: item.id == NotesLibrarySnapshot.root ? "tray" : "folder", id: item.id)
             }
             .padding(.leading, CGFloat(depth) * 12)
             if expanded.contains(item.id) {
@@ -197,19 +142,19 @@ struct NotesManagementView: View {
             HStack {
                 Text("管理备忘录").font(.system(size: 26, weight: .semibold, design: .serif))
                 Spacer()
-                Text("演示数据").font(.caption.weight(.semibold)).foregroundStyle(Ink.green)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Ink.sidebar, in: Capsule())
+                if busy && loaded { ProgressView().controlSize(.small) }
+                Button {
+                    Task { await reload() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .disabled(busy)
             }
-            if folder == ManagementDemo.trash {
-                Label("最近删除", systemImage: "trash").font(.callout)
-            } else {
-                HStack(spacing: 7) {
-                    breadcrumb("备忘录", id: ManagementDemo.root)
-                    ForEach(path) { item in
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                        breadcrumb(item.name, id: item.id)
-                    }
+            HStack(spacing: 7) {
+                breadcrumb("备忘录", id: NotesLibrarySnapshot.root)
+                ForEach(path) { item in
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                    breadcrumb(item.name, id: item.id)
                 }
             }
         }
@@ -224,48 +169,52 @@ struct NotesManagementView: View {
     }
 
     private var table: some View {
-        NotesOutline(demo: demo, folder: folder, selection: $selected, open: browse,
+        NotesOutline(snapshot: snapshot, folder: folder, selection: $selected, open: { id in
+                         guard let item = snapshot.items[id] else { return }
+                         if item.isContainer { browse(id) } else { show(item) }
+                     },
                      requestDrop: { ids, target in
                          guard canDrop(ids, on: target) else { return false }
-                         prepare(.move, ids: ids, destination: target)
+                         prepareMove(ids, destination: target)
                          return true
                      },
-                     canDrop: canDrop, menu: contextMenu, delete: deleteSelection)
+                     canDrop: canDrop, menu: contextMenu)
     }
 
     private func canDrop(_ ids: Set<String>, on target: String) -> Bool {
-        folder != ManagementDemo.trash && !ids.isEmpty && ids.isSubset(of: Set(visibleTree.map(\.id))) &&
+        !busy && !needsRefresh && !ids.isEmpty && ids.isSubset(of: Set(visibleTree.map(\.id))) &&
             destinations(for: ids).contains { $0.id == target }
     }
 
     private func contextMenu(for ids: Set<String>) -> NSMenu? {
-        guard !ids.isEmpty else { return nil }
+        guard !busy, !ids.isEmpty else { return nil }
         let menu = NSMenu()
-        if ids.count == 1, let item = visibleTree.first(where: { ids.contains($0.id) && $0.kind == .folder }) {
-            menu.addItem(NotesOutline.menuItem("打开") { browse(item.id) })
-            menu.addItem(.separator())
+        if ids.count == 1, let id = ids.first, let item = snapshot.items[id] {
+            if item.isContainer { menu.addItem(NotesOutline.menuItem("打开") { browse(id) }) }
+            menu.addItem(NotesOutline.menuItem("在备忘录中显示") { show(item) })
         }
-        if folder != ManagementDemo.trash {
-            if !destinations(for: ids).isEmpty {
-                menu.addItem(NotesOutline.menuItem("移动…") { prepare(.move, ids: ids) })
-            }
-            for action in ManagementOperation.deletions where canDelete(action, ids: ids) {
-                menu.addItem(NotesOutline.menuItem(action.rawValue) { prepare(action, ids: ids) })
-            }
+        if !needsRefresh && !destinations(for: ids).isEmpty {
+            menu.addItem(NotesOutline.menuItem("移动…") { prepareMove(ids) })
         }
         return menu.items.isEmpty ? nil : menu
     }
 
-    private func deleteSelection() -> Bool {
-        guard folder != ManagementDemo.trash else { return false }
-        if canDelete(.trashNotes, ids: selected) { prepare(.trashNotes) }
-        else if canDelete(.emptyFolders, ids: selected) { prepare(.emptyFolders) }
-        else { return false }
-        return true
+    private func show(_ item: ManagementItem) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await library.show(item)
+            } catch {
+                status = error.localizedDescription
+                failed = true
+            }
+        }
     }
 
     @ViewBuilder private func dropDestination<Content: View>(_ id: String, @ViewBuilder content: () -> Content) -> some View {
-        if id == ManagementDemo.trash || folder == ManagementDemo.trash {
+        if snapshot.items[id]?.kind != .folder {
             content()
         } else {
             content()
@@ -274,7 +223,7 @@ struct NotesManagementView: View {
                 .dropDestination(for: ManagementDrag.self) { payload, _ in
                     let ids = Set(payload.flatMap(\.ids))
                     guard canDrop(ids, on: id) else { return false }
-                    prepare(.move, ids: ids, destination: id)
+                    prepareMove(ids, destination: id)
                     return true
                 } isTargeted: { active in
                     if active { dropTarget = id }
@@ -283,32 +232,11 @@ struct NotesManagementView: View {
         }
     }
 
-    @ViewBuilder private func deleteActions(for ids: Set<String>) -> some View {
-        ForEach(ManagementOperation.deletions) { action in
-            Button(action.rawValue, role: .destructive) { prepare(action, ids: ids) }
-                .disabled(!canDelete(action, ids: ids))
-        }
-    }
-
-    private func canDelete(_ action: ManagementOperation, ids: Set<String>) -> Bool {
-        let items = topLevelSelection(ids)
-        guard !items.isEmpty else { return false }
-        switch action {
-        case .emptyFolders:
-            return items.allSatisfy { $0.kind == .folder && demo.children(of: $0.id).isEmpty }
-        case .consolidate:
-            return items.allSatisfy { $0.kind == .folder } && !destinations(for: ids, action: .consolidate).isEmpty
-        case .trashNotes:
-            return items.allSatisfy { $0.kind == .note }
-        case .move:
-            return false
-        }
-    }
-
     private var footer: some View {
         VStack(alignment: .leading, spacing: 9) {
             if !status.isEmpty {
-                Label(status, systemImage: "checkmark.circle").foregroundStyle(Ink.green)
+                Label(status, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
+                    .foregroundStyle(failed ? Color.secondary : Ink.green)
                     .font(.callout)
             }
             HStack {
@@ -317,19 +245,15 @@ struct NotesManagementView: View {
                 Spacer()
                 HStack(spacing: 6) {
                     Button { undo() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
-                        .disabled(undoHistory.isEmpty)
+                        .disabled(busy || needsRefresh || undoHistory.isEmpty)
                     Button { redo() } label: { Label("重做", systemImage: "arrow.uturn.forward") }
-                        .disabled(redoHistory.isEmpty)
+                        .disabled(busy || needsRefresh || redoHistory.isEmpty)
                 }
                 .labelStyle(.titleAndIcon)
                 .fixedSize()
-                if folder != ManagementDemo.trash {
-                    Menu("删除") { deleteActions(for: selected) }
-                        .fixedSize().disabled(chosen.isEmpty)
-                    Button("移动…") { prepare(.move) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(chosen.isEmpty || possibleDestinations.isEmpty)
-                }
+                Button("移动…") { prepareMove(selected) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || needsRefresh || possibleDestinations.isEmpty)
             }
         }
         .padding(.horizontal, 24).padding(.vertical, 14)
@@ -337,139 +261,150 @@ struct NotesManagementView: View {
         .overlay(alignment: .top) { Divider() }
     }
 
-    private func operationSheet(_ action: ManagementOperation) -> some View {
+    private var moveSheet: some View {
         VStack(alignment: .leading, spacing: 15) {
-            Text(action.rawValue).font(.title2.weight(.semibold))
-            Text(summary(for: action)).foregroundStyle(.secondary)
+            Text("移到文件夹").font(.title2.weight(.semibold))
+            let count = chosen.filter { $0.parent != destination }.count
+            Text("移动 \(count) 项。文件夹中的笔记和子文件夹会一起移动。")
+                .foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 7) {
-                    ForEach(chosen) { item in
-                        Label(item.name, systemImage: item.kind == .folder ? "folder" : "doc.text")
+                    ForEach(chosen.filter { $0.parent != destination }) { item in
+                        Label(item.name, systemImage: item.isContainer ? "folder" : "doc.text")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: min(110, CGFloat(chosen.count) * 24))
-            if action.needsDestination {
-                Picker("目标文件夹", selection: $destination) {
-                    ForEach(possibleDestinations) { item in
-                        let label = item.id == ManagementDemo.root ? item.name
-                            : (["备忘录"] + demo.path(to: item.id).map(\.name)).joined(separator: " / ")
-                        Text(label).tag(item.id)
-                    }
+            .frame(height: min(110, CGFloat(count) * 24))
+            Picker("目标文件夹", selection: $destination) {
+                ForEach(possibleDestinations) { item in
+                    Text(snapshot.path(to: item.id).map(\.name).joined(separator: " / ")).tag(item.id)
                 }
             }
-            Text("仅更改演示数据").font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("取消") { operation = nil }.keyboardShortcut(.cancelAction)
-                Button(action.destructive ? "确认" : "移动", role: action.destructive ? .destructive : nil) {
-                    apply(action)
-                }
-                .buttonStyle(.borderedProminent)
+                Button("取消") { confirmingMove = false }.keyboardShortcut(.cancelAction)
+                Button("移动") { applyMove() }.buttonStyle(.borderedProminent)
             }
         }
         .padding(24).frame(width: 470)
     }
 
-    private func summary(for action: ManagementOperation) -> String {
-        switch action {
-        case .move:
-            let notes = chosen.count - folders.count
-            if folders.isEmpty { return "移动 \(notes) 条笔记。" }
-            if notes == 0 { return "移动 \(folders.count) 个文件夹，并保留其中的子文件夹和笔记。" }
-            return "移动 \(folders.count) 个文件夹和 \(notes) 条笔记。所选文件夹中的子文件夹和笔记会一起移动。"
-        case .consolidate:
-            let noteCount = subtree.filter { $0.kind == .note }.count
-            let folderCount = folders.count + subtree.filter { $0.kind == .folder }.count
-            return "将 \(noteCount) 条笔记汇入同一个目标文件夹，然后移除 \(folderCount) 个已清空的文件夹（含子文件夹）。"
-        case .emptyFolders:
-            return "删除 \(folders.count) 个空文件夹。"
-        case .trashNotes:
-            return "将 \(chosen.count) 条笔记移到演示数据的「最近删除」。"
-        }
-    }
-
     private func browse(_ id: String) {
-        if id != ManagementDemo.trash {
-            expanded.insert(ManagementDemo.root)
-            expanded.formUnion(demo.path(to: id).map(\.id))
-        }
+        expanded.insert(NotesLibrarySnapshot.root)
+        expanded.formUnion(snapshot.path(to: id).map(\.id))
         guard id != folder else { return }
         folder = id
         selected = []
     }
 
-    private func prepare(_ action: ManagementOperation, ids: Set<String>? = nil, destination preferred: String? = nil) {
-        let items = ids ?? selected
-        guard folder != ManagementDemo.trash,
-              !items.isEmpty, items.isSubset(of: Set(visibleTree.map(\.id))) else { return }
-        if action.destructive && !canDelete(action, ids: items) { return }
-        let targets = destinations(for: items, action: action)
-        if action.needsDestination && targets.isEmpty { return }
-        selected = items
-        destination = preferred ?? targets.first?.id ?? ""
-        operation = action
+    private func prepareMove(_ ids: Set<String>, destination preferred: String? = nil) {
+        guard !busy, !needsRefresh, let first = destinations(for: ids).first else { return }
+        selected = ids
+        destination = preferred ?? first.id
+        confirmingMove = true
     }
 
-    private func apply(_ action: ManagementOperation) {
-        guard !chosen.isEmpty else { return }
-        if action.needsDestination && !possibleDestinations.contains(where: { $0.id == destination }) { return }
-        let pickedIDs = Set(chosen.map(\.id))
-        let subtreeIDs = Set(subtree.map(\.id))
-        let removedFolderIDs = Set((folders + subtree).filter { $0.kind == .folder }.map(\.id))
-        let result = summary(for: action)
-        undoHistory.append(demo)
-        redoHistory = []
-        switch action {
-        case .move, .trashNotes:
-            let target = action == .move ? destination : ManagementDemo.trash
-            for index in demo.items.indices where pickedIDs.contains(demo.items[index].id) {
-                demo.items[index].parent = target
-            }
-        case .emptyFolders:
-            demo.items.removeAll { pickedIDs.contains($0.id) }
-        case .consolidate:
-            for index in demo.items.indices where subtreeIDs.contains(demo.items[index].id) && demo.items[index].kind == .note {
-                demo.items[index].parent = destination
-            }
-            demo.items.removeAll { removedFolderIDs.contains($0.id) }
+    private func applyMove() {
+        guard possibleDestinations.contains(where: { $0.id == destination }) else { return }
+        let changes = chosen.filter { $0.parent != destination }.map { item in
+            NotesLibraryMove(item: item.id, kind: item.kind, account: item.account,
+                             source: item.parent, destination: destination)
         }
-        selected = []
-        operation = nil
-        status = "演示已完成。\(result)"
+        confirmingMove = false
+        perform(changes, mode: .move)
+    }
+
+    private enum MoveMode: String {
+        case move = "移动", undo = "撤销", redo = "重做"
     }
 
     private func undo() {
-        guard let previous = undoHistory.popLast() else { return }
-        redoHistory.append(demo)
-        restore(previous, message: "已撤销上一次操作。")
+        guard !busy, !needsRefresh, let last = undoHistory.last else { return }
+        perform(last.reversed().map(\.reversed), mode: .undo)
     }
 
     private func redo() {
-        guard let next = redoHistory.popLast() else { return }
-        undoHistory.append(demo)
-        restore(next, message: "已重做上一次操作。")
+        guard !busy, !needsRefresh, let last = redoHistory.last else { return }
+        perform(last, mode: .redo)
     }
 
-    private func restore(_ snapshot: ManagementDemo, message: String) {
-        demo = snapshot
-        if folder != ManagementDemo.trash && demo.path(to: folder).isEmpty { folder = ManagementDemo.root }
-        if folder != ManagementDemo.trash { browse(folder) }
+    private func perform(_ changes: [NotesLibraryMove], mode: MoveMode) {
+        guard !busy, !needsRefresh, !changes.isEmpty else { return }
+        busy = true
         selected = []
-        status = message
+        status = ""
+        Task {
+            defer { busy = false }
+            var completed: [NotesLibraryMove] = []
+            var errors: [String] = []
+            for change in changes {
+                do {
+                    try await library.move(change)
+                    completed.append(change)
+                } catch {
+                    errors.append(error.localizedDescription)
+                }
+            }
+            do {
+                update(try await library.load())
+            } catch {
+                needsRefresh = true
+                errors.append(error.localizedDescription)
+            }
+            let completedIDs = Set(completed.map(\.item))
+            switch mode {
+            case .move:
+                if !completed.isEmpty {
+                    undoHistory.append(completed)
+                    redoHistory = []
+                }
+            case .undo:
+                let remaining = undoHistory.removeLast().filter { !completedIDs.contains($0.item) }
+                if !remaining.isEmpty { undoHistory.append(remaining) }
+                if !completed.isEmpty { redoHistory.append(completed.reversed().map(\.reversed)) }
+            case .redo:
+                let remaining = redoHistory.removeLast().filter { !completedIDs.contains($0.item) }
+                if !remaining.isEmpty { redoHistory.append(remaining) }
+                if !completed.isEmpty { undoHistory.append(completed) }
+            }
+            failed = !errors.isEmpty
+            let result = "已\(mode.rawValue) \(completed.count) / \(changes.count) 项。"
+            status = errors.first.map { result + $0 } ?? result
+        }
+    }
+
+    private func reload() async {
+        busy = true
+        defer { busy = false }
+        do {
+            update(try await library.load())
+            status = ""
+            failed = false
+        } catch {
+            needsRefresh = true
+            status = error.localizedDescription
+            failed = true
+        }
+    }
+
+    private func update(_ value: NotesLibrarySnapshot) {
+        snapshot = value
+        loaded = true
+        needsRefresh = false
+        if folder != NotesLibrarySnapshot.root && snapshot.items[folder] == nil { browse(NotesLibrarySnapshot.root) }
+        selected.formIntersection(visibleTree.map(\.id))
     }
 }
 
 private struct NotesOutline: NSViewRepresentable {
-    let demo: ManagementDemo
+    let snapshot: NotesLibrarySnapshot
     let folder: String
     @Binding var selection: Set<String>
     let open: (String) -> Void
     let requestDrop: (Set<String>, String) -> Bool
     let canDrop: (Set<String>, String) -> Bool
     let menu: (Set<String>) -> NSMenu?
-    let delete: () -> Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -508,7 +443,6 @@ private struct NotesOutline: NSViewRepresentable {
             guard let coordinator, let outline, outline.numberOfSelectedRows == 1 else { return false }
             return coordinator.openItem(in: outline, at: outline.selectedRow)
         }
-        outline.deleteSelection = { [weak coordinator] in coordinator?.configuration?.delete() ?? false }
 
         let scroll = NSScrollView()
         scroll.borderType = .noBorder
@@ -547,7 +481,6 @@ private struct NotesOutline: NSViewRepresentable {
     private final class OutlineView: NSOutlineView {
         var makeMenu: ((Int) -> NSMenu?)?
         var openSelection: (() -> Bool)?
-        var deleteSelection: (() -> Bool)?
 
         override func menu(for event: NSEvent) -> NSMenu? {
             makeMenu?(row(at: convert(event.locationInWindow, from: nil)))
@@ -557,8 +490,6 @@ private struct NotesOutline: NSViewRepresentable {
             switch event.charactersIgnoringModifiers {
             case "\r", "\u{3}":
                 if openSelection?() == true { return }
-            case "\u{7F}", "\u{F728}":
-                if deleteSelection?() == true { return }
             default:
                 break
             }
@@ -611,10 +542,10 @@ private struct NotesOutline: NSViewRepresentable {
             updating = true
             defer { updating = false }
 
-            if previous?.demo != configuration.demo || previous?.folder != configuration.folder {
+            if previous?.snapshot != configuration.snapshot || previous?.folder != configuration.folder {
                 let navigated = previous?.folder != configuration.folder
                 let expanded = navigated ? [] : Set(keys.compactMap { outline.isItemExpanded($0.value) ? $0.key : nil })
-                let tree = configuration.demo.contents(of: configuration.folder)
+                let tree = configuration.snapshot.contents(of: configuration.folder)
                 keys = tree.reduce(into: [:]) { result, item in
                     result[item.id] = keys[item.id] ?? (item.id as NSString)
                 }
@@ -657,12 +588,16 @@ private struct NotesOutline: NSViewRepresentable {
             guard let id = item as? String, let item = items[id] else { return nil }
             switch tableColumn?.identifier.rawValue {
             case "name":
-                return CenteredCell(title: item.name, symbol: item.kind == .folder ? "folder" : "doc.text")
+                return CenteredCell(title: item.name, symbol: item.isContainer ? "folder" : "doc.text")
             case "kind":
-                return CenteredCell(title: item.kind == .folder ? "文件夹" : "笔记")
+                switch item.kind {
+                case .account: return CenteredCell(title: "账户")
+                case .folder: return CenteredCell(title: "文件夹")
+                case .note: return CenteredCell(title: "笔记")
+                }
             case "count":
-                guard item.kind == .folder else { return nil }
-                let count = configuration?.demo.contents(of: id).filter { $0.kind == .note }.count ?? 0
+                guard item.isContainer else { return nil }
+                let count = configuration?.snapshot.contents(of: id).filter { $0.kind == .note }.count ?? 0
                 return CenteredCell(title: "\(count) 条笔记")
             default:
                 return nil
@@ -691,8 +626,8 @@ private struct NotesOutline: NSViewRepresentable {
         }
 
         fileprivate func openItem(in outline: NSOutlineView, at row: Int) -> Bool {
-            guard row >= 0, let id = outline.item(atRow: row) as? String, items[id]?.kind == .folder else { return false }
-            configuration?.open(id)
+            guard row >= 0, let id = outline.item(atRow: row) as? String, let configuration else { return false }
+            configuration.open(id)
             return true
         }
 
@@ -703,7 +638,7 @@ private struct NotesOutline: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-            guard configuration?.folder != ManagementDemo.trash, let id = item as? String,
+            guard let id = item as? String, items[id]?.kind != .account,
                   let data = try? JSONEncoder().encode(ManagementDrag(ids: [id])) else { return nil }
             let entry = NSPasteboardItem()
             entry.setData(data, forType: ManagementDrag.pasteboardType)

@@ -203,11 +203,11 @@ actor NotesWriter {
         return hash.finalize()
     }
 
-    @discardableResult private static func script(_ code: String, _ args: [String]) throws -> String {
+    @discardableResult static func script(_ code: String, _ args: [String], helpers: String = "") throws -> String {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "on run argv\nwith timeout of 45 seconds\n" + code + "\nend timeout\nend run", "--"] + args
+        process.arguments = ["-e", "on run argv\nwith timeout of 45 seconds\n" + code + "\nend timeout\nend run\n" + helpers, "--"] + args
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
