@@ -28,19 +28,22 @@ private enum AppName {
 }
 
 enum SourcePlatform: String, CaseIterable, Identifiable, Sendable {
-    case flomo
+    case flomo, markdown
     var id: Self { self }
-    var name: String { rawValue }
+    var name: String { self == .markdown ? "Markdown" : rawValue }
     var backupLabel: String { "选择 " + name + " 备份" }
     var summary: String {
         switch self {
         case .flomo: "浮墨笔记 · ZIP、导出文件夹或 HTML"
+        case .markdown: "万能导、Notion 等 · Markdown 文件夹或 ZIP"
         }
     }
+    var fileTypes: [UTType] { self == .flomo ? [.zip, .folder, .html] : [.zip, .folder] }
 
     func read(_ url: URL) throws -> ImportSource {
         switch self {
         case .flomo: try ExportReader.read(url)
+        case .markdown: try MarkdownReader.read(url)
         }
     }
 }
@@ -75,6 +78,9 @@ struct AITitleProposal: Identifiable, Equatable {
     }
     @Published var folder = UserDefaults.standard.string(forKey: "importRootFolder") ?? "Flomo 导出" {
         didSet { UserDefaults.standard.set(folder, forKey: "importRootFolder") }
+    }
+    @Published var markdownFolder = UserDefaults.standard.string(forKey: "markdownRootFolder") ?? "Markdown 导入" {
+        didSet { UserDefaults.standard.set(markdownFolder, forKey: "markdownRootFolder") }
     }
     @Published var account = UserDefaults.standard.string(forKey: "importAccount") ?? "" {
         didSet { UserDefaults.standard.set(account, forKey: "importAccount") }
@@ -147,7 +153,8 @@ struct AITitleProposal: Identifiable, Equatable {
     }
 
     func selectPlatform(_ platform: SourcePlatform?) {
-        guard !working, source == nil else { return }
+        guard !working else { return }
+        if self.platform != platform { source = nil }
         self.platform = platform
         if let platform { platformDefaults.set(platform.rawValue, forKey: Self.lastPlatformKey) }
         notice = ""
@@ -177,7 +184,7 @@ struct AITitleProposal: Identifiable, Equatable {
                 aiErrors = [:]
                 aiReview = []
                 let destinations = Dictionary(uniqueKeysWithValues: loaded.memos.map { ($0.id, destination($0)) })
-                do { imported = try await writer.history(for: destinations) }
+                do { imported = try await writer.history(for: destinations, includeLegacy: chosen == .flomo) }
                 catch { notice = "无法核对旧导入记录：" + error.localizedDescription }
                 checked = Set(loaded.memos.map(\.id)).subtracting(imported)
                 if notice.hasPrefix("无法核对") { return }
@@ -210,6 +217,10 @@ struct AITitleProposal: Identifiable, Equatable {
         return choices.first ?? "未分类"
     }
     func destination(_ memo: Memo) -> Destination {
+        if let folders = memo.sourceFolders {
+            return Destination(account: account.trimmingCharacters(in: .whitespacesAndNewlines),
+                               components: [markdownFolder.trimmingCharacters(in: .whitespacesAndNewlines)] + folders)
+        }
         let route = route(memo)
         let override = pathOverrides[route]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return Destination.resolve(account: account, layout: layout, root: folder,
@@ -218,7 +229,8 @@ struct AITitleProposal: Identifiable, Equatable {
     }
     func importPicked(allowDuplicates: Bool = false) {
         guard !working, let source, !selected.isEmpty else { return }
-        if layout == .grouped && folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let root = platform == .markdown ? markdownFolder : folder
+        if (platform == .markdown || layout == .grouped) && root.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             notice = "请输入根文件夹名称。"
             return
         }
@@ -382,7 +394,7 @@ struct DeskView: View {
                minHeight: managingNotes || desk.platform != nil ? 600 : 465)
         .background(Ink.canvas)
         .tint(Ink.green)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.zip, .folder, .html]) { result in
+        .fileImporter(isPresented: $picking, allowedContentTypes: desk.platform?.fileTypes ?? [.zip, .folder]) { result in
             switch result {
             case .success(let url): desk.load(url)
             case .failure(let error): desk.notice = error.localizedDescription
@@ -436,15 +448,13 @@ struct DeskView: View {
                 }
             }.padding(.horizontal, 17).padding(.top, 17)
             if let platform = desk.platform {
-                if desk.source == nil {
-                    Button { desk.selectPlatform(nil) } label: {
-                        Label("返回平台选择", systemImage: "chevron.left")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Ink.green).disabled(desk.loading)
-                    .padding(.horizontal, 21)
+                Button { desk.selectPlatform(nil) } label: {
+                    Label("返回平台选择", systemImage: "chevron.left")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Ink.green).disabled(desk.working)
+                .padding(.horizontal, 21)
                 Button { picking = true } label: {
                     Label(platform.backupLabel, systemImage: "folder").frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -457,7 +467,7 @@ struct DeskView: View {
                         shelfRow("全部文章", icon: "square.stack", for: .all)
                         shelfRow("待导入", icon: "circle.dashed", for: .pending)
                         shelfRow("已导入", icon: "checkmark.circle", for: .imported)
-                        shelfRow("未打标签", icon: "tray", for: .untagged)
+                        if desk.platform == .flomo { shelfRow("未打标签", icon: "tray", for: .untagged) }
                         if !desk.tags.isEmpty {
                             HStack {
                                 Text("标签").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
@@ -529,7 +539,7 @@ struct DeskView: View {
                     Text("导入工作台")
                         .font(.system(size: 30, weight: .medium, design: .serif))
                     if let source = desk.source {
-                        Text(source.name + "  ·  \(desk.memos.count) 条 MEMO")
+                        Text(source.name + "  ·  \(desk.memos.count) 条笔记")
                             .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
@@ -543,7 +553,8 @@ struct DeskView: View {
             if desk.source != nil {
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索正文或标签", text: $desk.query).textFieldStyle(.plain)
+                    TextField(desk.platform == .markdown ? "搜索标题或正文" : "搜索标题、正文或标签",
+                              text: $desk.query).textFieldStyle(.plain)
                     if !desk.query.isEmpty {
                         Button { desk.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
                     }
@@ -616,8 +627,9 @@ struct DeskView: View {
                         .frame(width: 59, height: 54).rotationEffect(.degrees(9))
                     Image(systemName: "doc.zipper").font(.system(size: 24, weight: .light)).foregroundStyle(Ink.green)
                 }.frame(height: 66)
-                Text("拖入 \(platform.name) 导出的 ZIP").font(.system(size: 23, weight: .semibold, design: .serif))
-                Text("也可以选择已解压的导出文件夹，或汇总 HTML。")
+                Text(platform == .markdown ? "拖入 Markdown 文件夹或 ZIP" : "拖入 flomo 导出的 ZIP")
+                    .font(.system(size: 23, weight: .semibold, design: .serif))
+                Text(platform == .markdown ? "请保留导出文件夹里的子目录和附件。" : "也可以选择已解压的导出文件夹，或汇总 HTML。")
                     .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Button { picking = true } label: { Text(platform.backupLabel).padding(.horizontal, 7) }
                     .buttonStyle(PaperButton(emphasis: true)).disabled(desk.loading).padding(.top, 3)
@@ -689,20 +701,26 @@ struct DeskView: View {
     private var destinationSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("文件夹布局").font(.headline)
-            Picker("布局", selection: $desk.layout) {
-                ForEach(Layout.allCases) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.radioGroup)
-            if desk.layout == .grouped {
-                TextField("根文件夹", text: $desk.folder).textFieldStyle(.roundedBorder)
+            if desk.platform == .markdown {
+                TextField("根文件夹", text: $desk.markdownFolder).textFieldStyle(.roundedBorder)
+                Text("在根文件夹内保留 Markdown 文件的子目录。").font(.caption).foregroundStyle(.secondary)
+                TextField("账户名称（留空使用默认账户）", text: $desk.account).textFieldStyle(.roundedBorder)
+            } else {
+                Picker("布局", selection: $desk.layout) {
+                    ForEach(Layout.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.radioGroup)
+                if desk.layout == .grouped {
+                    TextField("根文件夹", text: $desk.folder).textFieldStyle(.roundedBorder)
+                }
+                TextField("账户名称（留空使用默认账户）", text: $desk.account).textFieldStyle(.roundedBorder)
+                Divider()
+                Text("无标签的 MEMO").font(.system(size: 12, weight: .semibold))
+                Picker("无标签的 MEMO", selection: $desk.untaggedPlacement) {
+                    ForEach(UntaggedPlacement.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.radioGroup)
+                Text(untaggedDestinationHint)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            TextField("账户名称（留空使用默认账户）", text: $desk.account).textFieldStyle(.roundedBorder)
-            Divider()
-            Text("无标签的 MEMO").font(.system(size: 12, weight: .semibold))
-            Picker("无标签的 MEMO", selection: $desk.untaggedPlacement) {
-                ForEach(UntaggedPlacement.allCases) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.radioGroup)
-            Text(untaggedDestinationHint)
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(19).frame(width: 360)
     }
 
@@ -1074,7 +1092,7 @@ struct MemoRow: View {
                         .lineSpacing(2).lineLimit(2, reservesSpace: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 9) {
-                        Text(memo.time).monospacedDigit()
+                        Text(memo.time).monospacedDigit().lineLimit(1)
                         if wasImported {
                             Label("已导入", systemImage: "checkmark.circle.fill")
                                 .fontWeight(.semibold).foregroundStyle(.secondary)

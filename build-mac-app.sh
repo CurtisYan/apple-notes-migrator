@@ -18,7 +18,7 @@ for arch in "${architectures[@]}"; do
   binary="$build_dir/AppleNotesMigrator-$arch"
   swiftc -O -target "${arch}-apple-macosx${minimum}" -sdk "$sdk" \
     -module-cache-path "$PWD/work/swift-cache" -import-objc-header MacApp/Archive.h \
-    -larchive MacApp/Core.swift MacApp/Notes.swift MacApp/AI.swift MacApp/NotesLibrary.swift MacApp/NotesManagement.swift MacApp/App.swift \
+    -larchive MacApp/Core.swift MacApp/Markdown.swift MacApp/Notes.swift MacApp/AI.swift MacApp/NotesLibrary.swift MacApp/NotesManagement.swift MacApp/App.swift \
     -o "$binary"
   binaries+=("$binary")
 done

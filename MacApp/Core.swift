@@ -14,6 +14,8 @@ struct Memo: Identifiable, Sendable {
     let blocks: [Block]
     let attachments: [URL]
     let missing: [String]
+    var sourceFolders: [String]? = nil
+    var sourceTitle: String? = nil
     struct Block: Sendable {
         let text: String
         let html: String
@@ -33,6 +35,7 @@ struct Memo: Identifiable, Sendable {
     }
 
     var displayTitle: String {
+        if let sourceTitle { return sourceTitle }
         for line in titleLines {
             let candidate = withoutClassificationTags(String(line))
             if !candidate.isEmpty { return String(candidate.prefix(64)) }
@@ -52,6 +55,7 @@ struct Memo: Identifiable, Sendable {
     }
 
     var expectedTitle: String? {
+        if let sourceTitle { return sourceTitle }
         guard let firstLine = titleLines.first else { return displayTitle }
         let raw = String(firstLine).trimmingCharacters(in: .whitespacesAndNewlines)
         if withoutClassificationTags(raw) != raw { return displayTitle }
@@ -75,7 +79,7 @@ private func wrapBlock(_ html: String, tag: String) -> String {
     return "<\(tag)>\(html[html.index(after: start)..<end.lowerBound])</\(tag)>"
 }
 
-private func sha(_ data: Data) -> String {
+func sha(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
@@ -95,23 +99,29 @@ final class ImportSource: @unchecked Sendable {
 
 enum ExportReader {
     static func read(_ url: URL) throws -> ImportSource {
+        try readSource(url) { source, directory in
+            if directory { return try parse(findHTML(in: source)) }
+            guard ["html", "htm"].contains(source.pathExtension.lowercased()) else {
+                throw AppFailure("请选择 flomo 的 ZIP、导出文件夹或 HTML。")
+            }
+            return try parse(source)
+        }
+    }
+
+    static func readSource(_ url: URL, parse: (URL, Bool) throws -> [Memo]) throws -> ImportSource {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let manager = FileManager.default
         let directory = try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
         var temporary: URL?
         do {
-            let candidate: URL
             if url.pathExtension.lowercased() == "zip", !directory {
-                let target = manager.temporaryDirectory.appendingPathComponent("flomo-\(UUID().uuidString)", isDirectory: true)
+                let target = manager.temporaryDirectory.appendingPathComponent("notes-export-\(UUID().uuidString)", isDirectory: true)
                 temporary = target
                 try manager.createDirectory(at: target, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 try unpack(url, into: target)
-                candidate = try findHTML(in: target)
-            } else if directory { candidate = try findHTML(in: url) }
-            else if ["html", "htm"].contains(url.pathExtension.lowercased()) { candidate = url }
-            else { throw AppFailure("请选择 flomo 的 ZIP、导出文件夹或 HTML。") }
-            let memos = try parse(candidate)
+            }
+            let memos = try parse(temporary ?? url, temporary != nil || directory)
             return ImportSource(name: url.lastPathComponent, memos: memos, temporary: temporary)
         } catch {
             if let temporary { try? manager.removeItem(at: temporary) }
@@ -292,12 +302,17 @@ enum ExportReader {
     }
 }
 
-private enum LocalAttachment {
+enum LocalAttachment {
     static func resolve(_ source: String, root: URL) -> URL? {
-        guard let parts = URLComponents(string: source), parts.scheme == nil,
-              parts.host == nil, !parts.path.hasPrefix("/"), !parts.path.contains("\\") else { return nil }
-        let candidate = root.appendingPathComponent(parts.path).standardizedFileURL.resolvingSymlinksInPath()
-        guard candidate.path.hasPrefix(root.path + "/"),
+        guard let parts = URLComponents(string: source), parts.scheme == nil, parts.host == nil else { return nil }
+        return resolvePath(parts.path, root: root, relativeTo: root)
+    }
+
+    static func resolvePath(_ path: String, root: URL, relativeTo directory: URL) -> URL? {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"), !path.contains("\0") else { return nil }
+        let relativePath = directory.appendingPathComponent(path).path
+        let candidate = URL(fileURLWithPath: relativePath).resolvingSymlinksInPath().standardizedFileURL
+        guard candidate.path.hasPrefix(root.path.hasSuffix("/") ? root.path : root.path + "/"),
               (try? candidate.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
         return candidate
     }

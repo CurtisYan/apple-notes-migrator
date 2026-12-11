@@ -72,10 +72,11 @@ actor NotesWriter {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    func history(for memoIDs: [String: Destination]) throws -> Set<String> {
+    func history(for memoIDs: [String: Destination], includeLegacy: Bool = true) throws -> Set<String> {
         var receipts = try loadReceipts()
         var seen = Set(receipts.values.compactMap { $0.phase == "complete" ? $0.memoID : nil })
             .intersection(Set(memoIDs.keys))
+        guard includeLegacy else { return seen }
         var unresolved = Set(receipts.values.filter { $0.phase == "complete" && $0.memoID == nil }.map(\.id))
         guard !unresolved.isEmpty else { return seen }
         var folders: [Destination: String] = [:]
