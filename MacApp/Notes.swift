@@ -51,9 +51,13 @@ actor NotesWriter {
         var memoID: String?
     }
     private let storage: URL
+    private let execute: @Sendable (String, [String]) throws -> String
     private var busy = false
-    init(storage: URL? = nil) {
+    init(storage: URL? = nil, execute: @escaping @Sendable (String, [String]) throws -> String = { code, args in
+        try NotesWriter.script(code, args)
+    }) {
         self.storage = storage ?? URL.applicationSupportDirectory.appendingPathComponent("Flomo to Notes", isDirectory: true)
+        self.execute = execute
     }
 
     private var receiptsFile: URL { storage.appendingPathComponent("imports.json") }
@@ -80,7 +84,7 @@ actor NotesWriter {
             let folderID: String
             if let cached = folders[destination] { folderID = cached }
             else {
-                folderID = try Self.script(Self.folderScript, [destination.account, "lookup"] + destination.components)
+                folderID = try execute(Self.folderScript, [destination.account, "lookup"] + destination.components)
                 folders[destination] = folderID
             }
             if folderID.isEmpty { continue }
@@ -139,7 +143,7 @@ actor NotesWriter {
         if !item.allowDuplicate && receipts.values.contains(where: { $0.phase == "complete" && $0.memoID == memo.id }) {
             return true
         }
-        let folderID = try Self.script(Self.folderScript, [item.destination.account, "create"] + entries)
+        let folderID = try execute(Self.folderScript, [item.destination.account, "create"] + entries)
         let baseKey = Self.receiptKey(folderID: folderID, memoID: memo.id)
         let key = item.allowDuplicate && receipts[baseKey]?.phase == "complete" ? baseKey + "-repeat" : baseKey
         func save(_ receipt: Receipt) throws {
@@ -158,41 +162,85 @@ actor NotesWriter {
                 }
                 receipt = nil
             } else {
-                let actual = try Self.script(Self.existsScript, [existing.id, folderID])
+                let actual = try execute(Self.existsScript, [existing.id, folderID])
                 if actual == "false" { receipt = nil }
             }
         }
         if receipt == nil {
-            let id = try Self.script(Self.createScript, [folderID, marker])
+            let id = try execute(Self.createScript, [folderID, marker])
             let created = Receipt(id: id, phase: "created", memoID: memo.id)
             try save(created)
             receipt = created
         }
         guard var current = receipt else { throw AppFailure("无法确认新笔记。") }
+        let rendered = memo.body(title: item.title)
+        let expectedText = try Self.bodyText(rendered)
+        let observed = try readBody(Self.readBodyScript, [current.id])
+        let observedText = try Self.bodyText(observed)
+        let staged = current.phase == "created" && observedText == marker
+        guard staged || observedText == expectedText else {
+            throw AppFailure("待恢复的笔记正文与导入内容不一致。")
+        }
         if current.phase == "created" {
             let body = workspace.appendingPathComponent("memo.html")
-            try memo.body(title: item.title).write(to: body, atomically: true, encoding: .utf8)
+            let previous = workspace.appendingPathComponent("previous.html")
+            if staged {
+                try rendered.write(to: body, atomically: true, encoding: .utf8)
+                try observed.write(to: previous, atomically: true, encoding: .utf8)
+            }
             let explicit = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let expected = explicit.isEmpty ? (memo.expectedTitle ?? "") : explicit
-            try Self.script(Self.bodyScript, [current.id, body.path, expected, marker])
+            let actual = try readBody(Self.bodyScript, [current.id, body.path, expected, staged ? previous.path : ""])
+            guard try Self.bodyText(actual) == expectedText else {
+                throw AppFailure("写入后回读的笔记正文与导入内容不一致。")
+            }
             current.phase = "body"
             try save(current)
         }
         for path in memo.attachments {
-            let id = try Self.script(Self.attachScript, [current.id, path.path, path.lastPathComponent])
+            let id = try execute(Self.attachScript, [current.id, path.path, path.lastPathComponent])
             let saved = workspace.appendingPathComponent("verify-\(UUID().uuidString)")
-            try Self.script(Self.saveScript, [current.id, id, saved.path])
+            _ = try execute(Self.saveScript, [current.id, id, saved.path])
             guard try Self.digest(saved) == Self.digest(path) else {
                 throw AppFailure("附件内容核对失败：\(path.lastPathComponent)")
             }
             try manager.removeItem(at: saved)
         }
-        let count = try Self.script(Self.countScript, [current.id])
+        let count = try execute(Self.countScript, [current.id])
         guard Int(count) == memo.attachments.count else { throw AppFailure("写入后附件数量不一致。") }
+        guard try Self.bodyText(readBody(Self.readBodyScript, [current.id])) == expectedText else {
+            throw AppFailure("写入后回读的笔记正文与导入内容不一致。")
+        }
         current.phase = "complete"
         current.memoID = memo.id
         try save(current)
         return false
+    }
+
+    private func readBody(_ code: String, _ args: [String]) throws -> String {
+        // The framing keeps the HTML's outer whitespace intact through script's stdout trimming.
+        let result = try execute(code, args)
+        guard result.count >= 2, result.first == "|", result.last == "|" else {
+            throw AppFailure("无法回读笔记正文。")
+        }
+        return String(result.dropFirst().dropLast())
+    }
+
+    private static func bodyText(_ markup: String) throws -> String {
+        guard !markup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let document = try XMLDocument(xmlString: markup, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever])
+        let ignored = ["head", "script", "style", "img", "object", "audio", "video", "source", "iframe", "svg"]
+        func collect(_ node: XMLNode, into text: inout String) {
+            if node.kind == .text {
+                text.append(node.stringValue ?? "")
+            } else if node.kind == .element && !ignored.contains(node.localName ?? "") {
+                for child in node.children ?? [] { collect(child, into: &text) }
+            }
+        }
+        guard let root = document.rootElement() else { throw AppFailure("无法解析笔记正文 HTML。") }
+        var text = ""
+        collect(root, into: &text)
+        return text.filter { !$0.isWhitespace }
     }
 
     private static func digest(_ url: URL) throws -> SHA256.Digest {
@@ -277,20 +325,27 @@ actor NotesWriter {
       return id of newNote
     end tell
     """
+    private static let readBodyScript = """
+    tell application "Notes" to return "|" & (body of note id (item 1 of argv)) & "|"
+    """
     private static let bodyScript = """
-    set rendered to read (POSIX file (item 2 of argv)) as «class utf8»
     set expected to item 3 of argv
-    set markerText to item 4 of argv
+    set previousPath to item 4 of argv
     tell application "Notes"
       set n to note id (item 1 of argv)
-      if (name of n) is markerText then
+      if previousPath is not "" then
+        set previousBody to read (POSIX file previousPath) as «class utf8»
+        set rendered to read (POSIX file (item 2 of argv)) as «class utf8»
+        considering case
+          if (body of n) is not previousBody then error "备忘录正文在写入前发生变更。"
+        end considering
+        if (count of attachments of n) is not 0 then error "待导入的笔记已有附件。"
         set body of n to rendered
-      else if (count of attachments of n) is not 0 then
-        error "这条未完成导入的笔记已被编辑。"
       end if
       if expected is not "" and (name of n) is not expected then
         error "写入后未能核对笔记标题。"
       end if
+      return "|" & (body of n) & "|"
     end tell
     """
     private static let attachScript = """
